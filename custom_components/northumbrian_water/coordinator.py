@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 
 from homeassistant.components.recorder import get_instance
@@ -21,6 +21,7 @@ from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     statistics_during_period,
 )
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -41,6 +42,7 @@ from .const import (
     CURRENCY_GBP,
     DEFAULT_INITIAL_DAYS,
     DOMAIN,
+    INITIAL_RETRY_MINUTES,
     UPDATE_INTERVAL_HOURS,
 )
 
@@ -82,6 +84,36 @@ class ImportResult:
     alerts: AlertStatus | None = None
 
 
+IMPORT_IMPORTING = "importing"
+IMPORT_COMPLETE = "complete"
+IMPORT_RETRYING = "retrying"
+IMPORT_FAILED = "failed"
+IMPORT_STATES = [IMPORT_IMPORTING, IMPORT_COMPLETE, IMPORT_RETRYING, IMPORT_FAILED]
+
+
+@dataclass(slots=True)
+class ImportProgress:
+    """Where the current or last refresh's fetch got to.
+
+    Kept off ``ImportResult`` because it changes during a refresh, while the
+    result only changes when one finishes.
+    """
+
+    status: str = IMPORT_IMPORTING
+    days_done: int = 0
+    days_total: int = 0
+    started: datetime | None = None
+    estimated_finish: datetime | None = None
+    next_attempt: datetime | None = None
+
+    @property
+    def percent(self) -> int:
+        """Share of the window's days fetched so far."""
+        if not self.days_total:
+            return 0
+        return round(100 * self.days_done / self.days_total)
+
+
 def _slug(meter_serial: str) -> str:
     return "".join(char if char.isalnum() else "_" for char in meter_serial.lower())
 
@@ -106,6 +138,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
     def __init__(
         self,
         hass: HomeAssistant,
+        config_entry: ConfigEntry,
         client: NorthumbrianWaterClient,
         meter: MeterInfo,
         lookback_days: int,
@@ -113,6 +146,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=f"{DOMAIN} {meter.meter_serial}",
             update_interval=timedelta(hours=UPDATE_INTERVAL_HOURS),
         )
@@ -123,14 +157,22 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self.cost_statistic_id = cost_statistic_id_for(meter.meter_serial)
         self._did_initial_import = False
         self._alerts_failing = False
+        self.progress = ImportProgress()
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
         # The first run after a restart reaches back further, so a new install
         # arrives with usable history instead of a single day.
+        initial = not self._did_initial_import
         window_days = self.lookback_days
-        if not self._did_initial_import:
+        if initial:
             window_days = max(self.lookback_days, DEFAULT_INITIAL_DAYS)
+            _LOGGER.info(
+                "Importing up to %s days of hourly readings for meter %s; this "
+                "takes a few minutes",
+                window_days,
+                self.meter.meter_serial,
+            )
 
         try:
             readings = await self._async_fetch_window(window_days)
@@ -139,15 +181,28 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             # rebuilds a dropped session in-band, so reaching here means the
             # rebuild failed too -- a portal fault, not a credential one.
             # Retrying quietly is right; prompting for a password is not.
+            self._retry_sooner_if_initial(initial)
+            self._set_progress_failed(IMPORT_RETRYING)
             raise UpdateFailed(str(err)) from err
         except NWLAuthError as err:
             # Surfaces in the UI as a re-authentication prompt rather than as a
             # generic failure, since only new credentials can fix it.
+            self._set_progress_failed(IMPORT_FAILED)
             raise ConfigEntryAuthFailed(str(err)) from err
         except NWLApiError as err:
+            self._retry_sooner_if_initial(initial)
+            self._set_progress_failed(IMPORT_RETRYING)
             raise UpdateFailed(str(err)) from err
 
         self._did_initial_import = True
+        self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
+        if initial:
+            _LOGGER.info(
+                "Imported %s hours of readings for meter %s",
+                len(readings),
+                self.meter.meter_serial,
+            )
+
         # After the readings, so it rides on the token and session they warmed.
         alerts = await self._async_fetch_alerts()
 
@@ -198,6 +253,25 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._alerts_failing = False
         return alerts
 
+    def _set_progress_failed(self, status: str) -> None:
+        """Record a failed fetch, and when the next attempt is due."""
+        self.progress.status = status
+        self.progress.estimated_finish = None
+        self.progress.next_attempt = (
+            datetime.now(UTC) + self.update_interval
+            if status == IMPORT_RETRYING and self.update_interval
+            else None
+        )
+
+    def _retry_sooner_if_initial(self, initial: bool) -> None:
+        """Retry a failed first import soon, not after a full interval.
+
+        Setup no longer waits for the first import, so Home Assistant's own
+        setup retry does not cover it.
+        """
+        if initial:
+            self.update_interval = timedelta(minutes=INITIAL_RETRY_MINUTES)
+
     async def _async_fetch_window(self, window_days: int) -> list[HourlyReading]:
         """Fetch hourly readings for the window.
 
@@ -214,11 +288,31 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # Home Assistant's own timezone would ask for the wrong day whenever the
         # two disagree.
         today = datetime.now(SITE_TZ).date()
+        started = datetime.now(UTC)
+        progress = self.progress = ImportProgress(
+            days_total=window_days + 1, started=started
+        )
+        self.async_update_listeners()
+
         readings: list[HourlyReading] = []
         for offset in range(window_days, -1, -1):
             day: date = today - timedelta(days=offset)
             day_readings = await self.client.async_get_hourly(self.meter, day)
             readings.extend(day_readings)
+
+            # One portal call per day, so the time per day so far is a fair
+            # guide to the time left.
+            progress.days_done += 1
+            now = datetime.now(UTC)
+            remaining = progress.days_total - progress.days_done
+            progress.estimated_finish = (
+                now + (now - started) / progress.days_done * remaining
+                if remaining
+                else None
+            )
+            self.async_update_listeners()
+
+        progress.status = IMPORT_COMPLETE
         readings.sort(key=lambda item: item.start)
         return readings
 

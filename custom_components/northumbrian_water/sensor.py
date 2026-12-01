@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -24,7 +25,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import NorthumbrianWaterConfigEntry
 from .const import CURRENCY_GBP
-from .coordinator import ImportResult, NorthumbrianWaterCoordinator
+from .coordinator import IMPORT_STATES, ImportResult, NorthumbrianWaterCoordinator
 from .entity import NorthumbrianWaterEntity
 
 
@@ -90,7 +91,10 @@ async def async_setup_entry(
     """Set up the diagnostic sensors."""
     coordinator = entry.runtime_data.coordinator
     async_add_entities(
-        NorthumbrianWaterSensor(coordinator, description) for description in SENSORS
+        [
+            *(NorthumbrianWaterSensor(coordinator, desc) for desc in SENSORS),
+            NorthumbrianWaterImportSensor(coordinator),
+        ]
     )
 
 
@@ -126,4 +130,46 @@ class NorthumbrianWaterSensor(NorthumbrianWaterEntity, SensorEntity):
             "statistic_id": data.statistic_id,
             "cost_statistic_id": data.cost_statistic_id or "",
             "days_with_data": data.days_with_data,
+        }
+
+
+class NorthumbrianWaterImportSensor(NorthumbrianWaterEntity, SensorEntity):
+    """Whether a history import is running, how far it got, and when it ends.
+
+    The first import after setup or a restart takes minutes and runs in the
+    background, so without this the only sign of it is sensors reading
+    unknown.
+    """
+
+    entity_description = SensorEntityDescription(
+        key="history_import",
+        translation_key="history_import",
+        device_class=SensorDeviceClass.ENUM,
+        options=IMPORT_STATES,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    )
+
+    def __init__(self, coordinator: NorthumbrianWaterCoordinator) -> None:
+        super().__init__(coordinator, self.entity_description.key)
+
+    @property
+    def available(self) -> bool:
+        """Stay available when a refresh fails: reporting that is the point."""
+        return True
+
+    @property
+    def native_value(self) -> str:
+        """Return the import status."""
+        return self.coordinator.progress.status
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return how far the import got and when it should finish."""
+        progress = self.coordinator.progress
+        return {
+            "progress": progress.percent,
+            "days_done": progress.days_done,
+            "days_total": progress.days_total,
+            "estimated_finish": progress.estimated_finish,
+            "next_attempt": progress.next_attempt,
         }
