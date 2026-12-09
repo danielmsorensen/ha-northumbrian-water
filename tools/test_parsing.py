@@ -26,6 +26,7 @@ _plan = load_statistics_plan()
 _usage = load_usage()
 refresh_window_days = _plan.refresh_window_days
 baseline_from_last = _plan.baseline_from_last
+unsettled_window_days = _plan.unsettled_window_days
 LastStatistic = _plan.LastStatistic
 NorthumbrianWaterClient = _api.NorthumbrianWaterClient
 NWLConnectionError = _api.NWLConnectionError
@@ -616,6 +617,62 @@ def test_window_reaches_back_to_last_statistic() -> None:
         "cap never shrinks the configured window",
         refresh_window_days(today, 30, datetime(2026, 8, 19, tzinfo=UTC), 20, LONDON),
         30,
+    )
+
+
+def test_unsettled_window() -> None:
+    """Routine refreshes skip days already complete with actual reads."""
+    print("routine window skips settled days")
+    today = date(2026, 1, 20)
+
+    def ago(*offsets: int) -> set[date]:
+        return {today - timedelta(days=offset) for offset in offsets}
+
+    settled = ago(*range(2, 31))
+    newest = today - timedelta(days=2)
+    check(
+        "all settled: only the revision days",
+        unsettled_window_days(today, 10, 3, settled, newest),
+        3,
+    )
+    check(
+        "estimated or partial day 7 is fetched again",
+        unsettled_window_days(today, 10, 3, settled - ago(7), newest),
+        7,
+    )
+    check(
+        "oldest unsettled day decides",
+        unsettled_window_days(today, 10, 3, settled - ago(5, 9), newest),
+        9,
+    )
+    check(
+        "unsettled day past the lookback is left",
+        unsettled_window_days(today, 10, 3, settled - ago(12), newest),
+        3,
+    )
+    check(
+        "nothing known (after a restart): whole lookback",
+        unsettled_window_days(today, 10, 3, set(), None),
+        10,
+    )
+    check(
+        "lookback below the revision days caps it",
+        unsettled_window_days(today, 2, 3, settled, newest),
+        2,
+    )
+    # The portal stalled: the newest complete day is a week old and the days
+    # since are empty, so those are fetched anyway; it is kept too.
+    check(
+        "keeps the newest complete day",
+        unsettled_window_days(
+            today, 10, 3, ago(*range(7, 31)), today - timedelta(days=7)
+        ),
+        7,
+    )
+    check(
+        "newest complete day past the lookback is not reached for",
+        unsettled_window_days(today, 10, 3, set(), today - timedelta(days=15)),
+        10,
     )
 
 
@@ -1215,6 +1272,7 @@ def main() -> int:
         test_classify_account_without_meter,
         test_unsupported_reason,
         test_window_reaches_back_to_last_statistic,
+        test_unsettled_window,
         test_baseline_from_last_statistic,
         test_account_billing,
         test_account_meter_status,

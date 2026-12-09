@@ -13,10 +13,15 @@ CONF_LOOKBACK_DAYS = "lookback_days"
 CONF_COST_STATISTIC = "cost_statistic"
 
 # The portal only publishes smart-meter reads after a delay of a couple of days,
-# and occasionally backfills an hour it previously reported as empty. Every
-# refresh therefore re-imports this many days and recomputes the running sum, so
-# late arrivals correct themselves instead of being lost.
+# and occasionally backfills an hour it previously reported as empty. A refresh
+# therefore re-imports, from up to this many days back, every day not yet seen
+# complete with actual reads, and recomputes the running sum, so late arrivals
+# correct themselves instead of being lost.
 DEFAULT_LOOKBACK_DAYS = 10
+
+# Days always re-imported, complete or not, while the portal may still revise
+# them: it publishes a day or two late, plus a day's margin.
+REVISION_DAYS = 3
 
 # Whether to write the cost statistic. Off suits unmetered accounts billed by
 # rateable value, where the portal's per-hour cost is notional.

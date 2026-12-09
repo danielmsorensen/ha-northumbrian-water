@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
+from operator import attrgetter
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -90,7 +91,7 @@ SENSORS: tuple[NWLSensorDescription, ...] = (
                 UnitOfVolume.LITERS if kind == "usage" else CURRENCY_GBP
             ),
             suggested_display_precision=0 if kind == "usage" else 2,
-            value_fn=lambda data, attr=f"{period}_{unit}": getattr(data, attr),
+            value_fn=attrgetter(f"{period}_{unit}"),
         )
         for period in ("this_month", "last_month", "this_year")
         for kind, unit in (("usage", "litres"), ("cost", "cost"))

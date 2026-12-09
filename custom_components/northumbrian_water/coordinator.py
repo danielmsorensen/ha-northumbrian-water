@@ -15,8 +15,8 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from typing import Any, TypedDict, cast
 
-from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
@@ -28,6 +28,8 @@ from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import update_coordinator
+from homeassistant.helpers.recorder import get_instance
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -61,9 +63,15 @@ from .const import (
     INCIDENT_UPDATE_INTERVAL_MINUTES,
     INITIAL_RETRY_MINUTES,
     MAX_BACKFILL_DAYS,
+    REVISION_DAYS,
     UPDATE_INTERVAL_HOURS,
 )
-from .statistics_plan import LastStatistic, baseline_from_last, refresh_window_days
+from .statistics_plan import (
+    LastStatistic,
+    baseline_from_last,
+    refresh_window_days,
+    unsettled_window_days,
+)
 from .usage import AVERAGE_DAYS, DailyAverage, daily_average
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,12 +94,9 @@ STALE_READINGS_DAYS = 7
 
 # UpdateFailedUnreachable (HA 2026.12) logs "is unavailable" at info rather
 # than error. Older cores lack it; plain UpdateFailed behaves as before.
-try:
-    from homeassistant.helpers.update_coordinator import (
-        UpdateFailedUnreachable as _UpdateFailedUnreachable,
-    )
-except ImportError:  # pragma: no cover - cores older than 2026.12
-    _UpdateFailedUnreachable = UpdateFailed
+_UpdateFailedUnreachable: type[UpdateFailed] = getattr(
+    update_coordinator, "UpdateFailedUnreachable", UpdateFailed
+)
 
 # Home Assistant 2025.2 replaced the has_mean flag with a mean_type enum. Both
 # spellings are accepted here so the integration works either side of that.
@@ -116,8 +121,20 @@ _HAS_UNIT_CLASS = "unit_class" in (
 )
 
 
-def _unit_class_metadata(unit_class: str | None) -> dict[str, object]:
-    return {"unit_class": unit_class} if _HAS_UNIT_CLASS else {}
+def _metadata(
+    name: str, statistic_id: str, unit: str, unit_class: str | None
+) -> StatisticMetaData:
+    """Return sum-statistic metadata in the spelling this core accepts."""
+    metadata: dict[str, Any] = {
+        **_MEAN_METADATA,
+        "has_sum": True,
+        "name": name,
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        **({"unit_class": unit_class} if _HAS_UNIT_CLASS else {}),
+        "unit_of_measurement": unit,
+    }
+    return cast(StatisticMetaData, metadata)
 
 
 @dataclass(slots=True)
@@ -155,6 +172,17 @@ class ImportResult:
     latest_day: date | None = None
     latest_day_complete: bool = False
     latest_day_estimated_hours: int | None = None
+
+
+class PeriodTotals(TypedDict):
+    """The portal's own period totals, as ``ImportResult`` fields."""
+
+    this_month_litres: float | None
+    this_month_cost: float | None
+    last_month_litres: float | None
+    last_month_cost: float | None
+    this_year_litres: float | None
+    this_year_cost: float | None
 
 
 IMPORT_IMPORTING = "importing"
@@ -246,6 +274,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._meter_reading_failing = False
         self._last_full_day: date | None = None
         self._period_failures: set[str] = set()
+        # Days in the lookback window that the last fetch of each found
+        # complete, and the subset with no estimated hours. Routine refreshes
+        # skip settled days; empty after a restart, so the first refresh
+        # fetches its whole window.
+        self._complete_days: set[date] = set()
+        self._settled_days: set[date] = set()
         # The property's grid reference from the last account read, for the
         # incident lookup. Kept when a later account read fails.
         self.location: PremiseLocation | None = None
@@ -288,16 +322,30 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         window_days = refresh_window_days(
             today, window_days, oldest, MAX_BACKFILL_DAYS, SITE_TZ
         )
-        if window_days > usual_days:
+        backfill = window_days > usual_days
+        if backfill:
             _LOGGER.info(
                 "Importing %s days for meter %s to fill the gap since the last "
                 "stored reading",
                 window_days,
                 self.meter.meter_serial,
             )
+        elif not initial:
+            # Days already seen complete with actual reads, and past the
+            # portal's revisions, are not fetched again.
+            newest_complete = max(self._complete_days, default=None)
+            window_days = unsettled_window_days(
+                today,
+                self.lookback_days,
+                REVISION_DAYS,
+                self._settled_days,
+                newest_complete,
+            )
 
         try:
-            readings = await self._async_fetch_window(today, window_days)
+            readings, complete, settled = await self._async_fetch_window(
+                today, window_days
+            )
         except NWLSessionError as err:
             # Caught before NWLAuthError, which it subclasses. The client
             # rebuilds a dropped session in-band, so reaching here means the
@@ -323,7 +371,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             raise UpdateFailed(str(err)) from err
 
         self._did_initial_import = True
-        if window_days > usual_days:
+        if backfill:
             self._backfilled_from = oldest
         self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
         if initial:
@@ -344,6 +392,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 window_days,
                 self.meter.meter_serial,
             )
+            self._record_day_status(today, window_days, complete, settled)
             result = self.data or ImportResult(statistic_id=self.statistic_id)
             self._update_stale_issue(result.latest_reading_start)
             return replace(
@@ -365,6 +414,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 readings[0].start, self.cost_statistic_id, cost_last
             )
             await self._async_write_cost_statistics(readings, cost_baseline)
+        # Only once written: a settled day is never fetched again, so it must
+        # be stored as fetched.
+        self._record_day_status(today, window_days, complete, settled)
         self._update_stale_issue(readings[-1].start)
         # After the writes, so a failure here cannot cost the import, and on
         # the session the readings just warmed.
@@ -421,13 +473,16 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             row_start, state = row.get("start"), row.get("state")
             if state is None or row_start is None:
                 continue
-            if not isinstance(row_start, datetime):
-                row_start = datetime.fromtimestamp(row_start, UTC)
-            if row_start < end:
-                hours.append((row_start, float(state)))
+            hour = (
+                row_start
+                if isinstance(row_start, datetime)
+                else datetime.fromtimestamp(row_start, UTC)
+            )
+            if hour < end:
+                hours.append((hour, float(state)))
         return hours
 
-    async def _async_fetch_periods(self) -> dict[str, float | None]:
+    async def _async_fetch_periods(self) -> PeriodTotals:
         """Fetch this month, last month and this year from the portal.
 
         The monthly endpoint never returns the current month, but the yearly
@@ -442,15 +497,17 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         last_month_start = (month_start - timedelta(days=1)).replace(day=1)
 
         # Every key is set, so a failed call clears the previous refresh's value.
-        values: dict[str, float | None] = {
-            f"{period}_{unit}": None
-            for period in ("this_month", "last_month", "this_year")
-            for unit in ("litres", "cost")
-        }
+        values = PeriodTotals(
+            this_month_litres=None,
+            this_month_cost=None,
+            last_month_litres=None,
+            last_month_cost=None,
+            this_year_litres=None,
+            this_year_cost=None,
+        )
 
-        def store(prefix: str, bucket: PeriodUsage | None) -> None:
-            values[f"{prefix}_litres"] = bucket.litres if bucket else 0.0
-            values[f"{prefix}_cost"] = round(bucket.cost, 2) if bucket else 0.0
+        def totals(bucket: PeriodUsage | None) -> tuple[float, float]:
+            return (bucket.litres, round(bucket.cost, 2)) if bucket else (0.0, 0.0)
 
         year = await self._async_period_call(
             "this year", self.client.async_get_yearly(self.meter, year_start)
@@ -467,13 +524,17 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # No bucket from a successful call means nothing used (or published)
         # yet in a running period, but no data at all for a finished month.
         if year is not None:
-            store("this_year", select_period(year, today.year))
+            values["this_year_litres"], values["this_year_cost"] = totals(
+                select_period(year, today.year)
+            )
         if month is not None:
-            store("this_month", select_period(month, today.year))
+            values["this_month_litres"], values["this_month_cost"] = totals(
+                select_period(month, today.year)
+            )
         if last is not None:
             bucket = select_period(last, last_month_start.year, last_month_start.month)
             if bucket:
-                store("last_month", bucket)
+                values["last_month_litres"], values["last_month_cost"] = totals(bucket)
         return values
 
     async def _async_period_call(
@@ -720,8 +781,11 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
 
     async def _async_fetch_window(
         self, today: date, window_days: int
-    ) -> list[HourlyReading]:
+    ) -> tuple[list[HourlyReading], set[date], set[date]]:
         """Fetch hourly readings for ``window_days`` before ``today``, and today.
+
+        Returns the readings, the days that came back complete, and the
+        complete days with no estimated hours.
 
         A day the portal reports as empty is simply absent from the result. That
         is normal for the most recent day or two and is stable between runs, so
@@ -739,10 +803,16 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self.async_update_listeners()
 
         readings: list[HourlyReading] = []
+        complete: set[date] = set()
+        settled: set[date] = set()
         for offset in range(window_days, -1, -1):
             day: date = today - timedelta(days=offset)
             day_readings = await self.client.async_get_hourly(self.meter, day)
             readings.extend(day_readings)
+            if len(day_readings) >= full_day_hours(day):
+                complete.add(day)
+                if not any(reading.estimated for reading in day_readings):
+                    settled.add(day)
 
             # One portal call per day, so the time per day so far is a fair
             # guide to the time left.
@@ -758,7 +828,21 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
 
         progress.status = IMPORT_COMPLETE
         readings.sort(key=lambda item: item.start)
-        return readings
+        return readings, complete, settled
+
+    def _record_day_status(
+        self, today: date, window_days: int, complete: set[date], settled: set[date]
+    ) -> None:
+        """Replace the fetched days' status; forget days past the lookback."""
+        oldest_fetched = today - timedelta(days=window_days)
+        oldest_kept = today - timedelta(days=self.lookback_days)
+
+        def merge(known: set[date], fetched: set[date]) -> set[date]:
+            kept = {day for day in known if oldest_kept <= day < oldest_fetched}
+            return kept | {day for day in fetched if day >= oldest_kept}
+
+        self._complete_days = merge(self._complete_days, complete)
+        self._settled_days = merge(self._settled_days, settled)
 
     async def _async_last_statistic(self, statistic_id: str) -> LastStatistic | None:
         """Return the newest stored row, however old."""
@@ -820,15 +904,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self, readings: list[HourlyReading], baseline: float
     ) -> None:
         """Write the window as external statistics."""
-        metadata: StatisticMetaData = {
-            **_MEAN_METADATA,  # type: ignore[typeddict-item]
-            "has_sum": True,
-            "name": f"Water consumption ({self.meter.meter_serial})",
-            "source": DOMAIN,
-            "statistic_id": self.statistic_id,
-            **_unit_class_metadata(_UNIT_CLASS_VOLUME),  # type: ignore[typeddict-item]
-            "unit_of_measurement": UnitOfVolume.LITERS,
-        }
+        metadata = _metadata(
+            f"Water consumption ({self.meter.meter_serial})",
+            self.statistic_id,
+            UnitOfVolume.LITERS,
+            _UNIT_CLASS_VOLUME,
+        )
 
         running = baseline
         statistics: list[StatisticData] = []
@@ -866,15 +947,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         inventing a unit rate, which would go stale at the next tariff change.
         """
 
-        metadata: StatisticMetaData = {
-            **_MEAN_METADATA,  # type: ignore[typeddict-item]
-            "has_sum": True,
-            "name": f"Water cost ({self.meter.meter_serial})",
-            "source": DOMAIN,
-            "statistic_id": self.cost_statistic_id,
-            **_unit_class_metadata(_UNIT_CLASS_NONE),  # type: ignore[typeddict-item]
-            "unit_of_measurement": CURRENCY_GBP,
-        }
+        metadata = _metadata(
+            f"Water cost ({self.meter.meter_serial})",
+            self.cost_statistic_id,
+            CURRENCY_GBP,
+            _UNIT_CLASS_NONE,
+        )
 
         running = baseline
         statistics: list[StatisticData] = []

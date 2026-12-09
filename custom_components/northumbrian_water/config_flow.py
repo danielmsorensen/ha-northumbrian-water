@@ -178,19 +178,15 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
         self._abort_if_unique_id_configured()
         return self.async_create_entry(title=self._title_for(meter), data=data)
 
-    def _title_for(self, meter: MeterInfo) -> str:
-        """Name the entry after the account it bills to.
+    @staticmethod
+    def _title_for(meter: MeterInfo) -> str:
+        """Name the entry after the meter, never the account or address.
 
-        The meter serial is appended only when this login covers more than one
-        meter: two meters on the same account would otherwise produce two
-        entries with identical titles.
+        Titles show in screenshots and logs, so they carry nothing that bills
+        or locates anyone. The serial's last four characters keep entries for
+        several meters apart.
         """
-        if not meter.account_id:
-            return meter.address or f"Meter {meter.meter_serial}"
-        title = f"Account Number {meter.account_id}"
-        if len(self._meters or []) > 1:
-            title = f"{title} ({meter.meter_serial})"
-        return title
+        return f"NWL meter {meter.meter_serial[-4:]}"
 
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]

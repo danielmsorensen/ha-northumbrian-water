@@ -63,7 +63,7 @@ Under the integration's **Configure** button:
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| Days to re-import on every refresh | 10 | Rolling window re-imported each refresh, 2 to 60. See [How it behaves](#how-it-behaves). |
+| Days to re-import on every refresh | 10 | How far back a refresh re-checks days still incomplete or estimated, 2 to 60. See [How it behaves](#how-it-behaves). |
 | Import water cost | On | Writes the cost statistic. Turn off if you pay by rateable value (smart meter fitted but not billed on it): the portal still prices each hour, but that is not what you pay. Off stops new cost data; existing cost history is kept, not deleted. |
 
 ### Add it to the Energy dashboard
@@ -76,7 +76,7 @@ Pick the *statistics* above, not one of this integration's sensors. The consumpt
 
 ## How it behaves
 
-- **Readings arrive late.** The portal publishes smart meter reads a day or two after the fact, and occasionally backfills an hour it had previously reported as empty. The integration therefore refreshes every 6 hours and re-imports a rolling window (10 days by default, adjustable from 2 to 60 under the integration's **Configure** button), recomputing the running total each time. The first refresh after a restart reaches back 30 days. It runs in the background and takes a few minutes, so right after setup the sensors show *unknown* until it finishes. After longer downtime the integration fills the gap since the last stored reading (up to 90 days), and the running total carries on from where it stopped rather than resetting.
+- **Readings arrive late.** The portal publishes smart meter reads a day or two after the fact, and occasionally backfills an hour it had previously reported as empty. The integration therefore refreshes every 6 hours and re-imports every day in a rolling window (10 days by default, adjustable from 2 to 60 under the integration's **Configure** button) that is not yet complete with actual reads, plus always the last 3 days, recomputing the running total each time. The first refresh after a restart reaches back 30 days. It runs in the background and takes a few minutes, so right after setup the sensors show *unknown* until it finishes. After longer downtime the integration fills the gap since the last stored reading (up to 90 days), and the running total carries on from where it stopped rather than resetting.
 
 - **Clock changes are handled.** The NWL portal reports the *end* of each hour as a naïve UK wall-clock time, so it is resolved to an instant before an hour is subtracted. Doing it the other way round breaks the spring change, where the first row of the day is stamped 02:00 because 00:00-01:00 GMT ends when the clock reads 02:00 BST. In March that gives a 23 hour day. In October the portal returns 24 rows for the 25 hour day, publishing nothing for one half of the repeated hour, so that day has a real one hour gap. Both shapes were taken from the live API and are covered by tests.
 
@@ -87,7 +87,7 @@ Pick the *statistics* above, not one of this integration's sensors. The consumpt
 
 ## What it creates
 
-The config entry is titled `Account Number <account number>` (with the meter serial appended if the login covers more than one meter), so the Integrations page identifies which account is being billed. One device per meter, named `NWL Water Meter (<serial>)`, carrying:
+The config entry is titled `NWL meter <last 4 characters of the serial>`, so screenshots of the Integrations page show no account number. Entries created before this keep their old `Account Number …` title; rename them from the entry's menu if you like. One device per meter, named `NWL Water Meter (<serial>)`, carrying:
 
 | Entity | Purpose |
 | --- | --- |
@@ -142,7 +142,7 @@ automation:
 
 Replace `SERIAL` with your meter serial in lower case, or copy the entity id from the device page.
 
-The two diagnostics are off unless you turn them on, from the entity's settings on the device page. They are worth enabling if the Energy dashboard ever looks wrong: `last_reading_time` shows whether the portal is still publishing, and `hours_in_last_import` shows whether the last refresh wrote anything. Note that `hours_in_last_import` counts the last refresh's *window*, not the whole history, so it reads around 700 just after a restart or reload (30 day re-import) and around 240 on routine refreshes (11 day window).
+The two diagnostics are off unless you turn them on, from the entity's settings on the device page. They are worth enabling if the Energy dashboard ever looks wrong: `last_reading_time` shows whether the portal is still publishing, and `hours_in_last_import` shows whether the last refresh wrote anything. Note that `hours_in_last_import` counts the last refresh's *window*, not the whole history, so it reads around 700 just after a restart or reload (30 day re-import) and around 50 to 100 on routine refreshes (only the days not yet settled).
 
 The alerts are worked out by Northumbrian Water from the meter's readings, so they lag the real event by however long the portal takes to publish, and are checked on every refresh (every 6 hours). If the portal cannot be asked, they show *unavailable* rather than *off*. The raw alert codes are in the `alert_codes` attribute.
 

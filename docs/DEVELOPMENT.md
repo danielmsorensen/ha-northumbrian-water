@@ -27,7 +27,7 @@ config entry ──► NorthumbrianWaterClient (api.py)       one aiohttp sessio
                         │
                         ▼
               NorthumbrianWaterCoordinator              every 6 h
-                ├─ fetch lookback+1 days of hourly readings (UK local days)
+                ├─ fetch hourly readings from the oldest unsettled day (UK local days)
                 ├─ read the newest stored statistic; reach back to it after downtime
                 ├─ read baseline sum just before the window from the recorder
                 ├─ async_add_external_statistics  → northumbrian_water:water_<serial>       (L)
@@ -57,7 +57,7 @@ That login is the only part setup waits for. It proves the credentials and the a
 The portal publishes readings a day or two late, so there is no live value to record as state. The coordinator writes **external statistics** instead, which lets each hour land at its true start time.
 
 - Statistic ids are `northumbrian_water:water_<slug>` and `northumbrian_water:water_cost_<slug>`. The slug is the meter serial, lower-cased, with non-alphanumerics replaced by `_`.
-- Every refresh re-imports the whole window and recomputes cumulative `sum`, continuing from the last `sum` recorded before the window. Late backfills and corrections are therefore absorbed rather than lost.
+- Every refresh re-imports its window and recomputes cumulative `sum`, continuing from the last `sum` recorded before the window. Late backfills and corrections are therefore absorbed rather than lost.
 - The baseline comes from the newest stored row (`get_last_statistics`). If that row predates the window and has a `sum`, that is the baseline, however old it is. Otherwise the row just before the window is looked up, first in the 30 days before it, then across all history (a long hole in the portal's data). The total never resets after downtime.
 - Each statistic takes its own baseline. The window follows the older of the two newest rows, so neither is left with a gap.
 - The cost sum is rounded to 2 dp at each step so float error never shows as fractions of a penny.
@@ -69,8 +69,10 @@ The portal publishes readings a day or two late, so there is no live value to re
 | Situation | Days requested |
 | --- | --- |
 | First refresh after start or reload | `max(lookback, 30)` + today |
-| Routine refresh | `lookback` (default 10, options range 2 to 60) + today |
+| Routine refresh | From the oldest unsettled day in the last `lookback` days (default 10, options range 2 to 60), at least 3 days (`REVISION_DAYS`), + today |
 | Newest stored statistic older than the above | Back to that statistic's local day, capped at 90 days (`MAX_BACKFILL_DAYS`) + today |
+
+A day is settled once a fetch found it complete (`full_day_hours`) with no estimated hour, and the statistics from that fetch were written. Settled days older than `REVISION_DAYS` are not fetched again; any other day in the lookback (empty, partial, estimated) is, until it settles or leaves the lookback. The window stays contiguous up to today, since sums are recomputed from its first hour, and also keeps the newest complete day, which the last-full-day sensors read. Typically 3 to 4 days instead of 11. Day status is kept in memory only, so the first refresh after a start or reload fetches its whole window. Pure logic in `statistics_plan.unsettled_window_days`.
 
 After more than 90 days of downtime the older part of the gap stays empty, but the sum still carries across it. A gap is reached for once per newest stored row: if the portal returns nothing newer (a meter that stopped reporting), later refreshes go back to the usual window instead of repeating the long fetch every 6 hours. Each day is one portal call, so the cap bounds how long the catch-up takes.
 
@@ -343,6 +345,10 @@ pytest --cov=custom_components.northumbrian_water --cov-report=term-missing
 
 `requirements_test.txt` pins the core matching `hacs.json`'s minimum. Bump it together with that minimum.
 
+### Type checking
+
+The package is checked with `mypy --strict` (config in `pyproject.toml`), against the minimum core: in the same environment, `pip install mypy` then `mypy`. Newer cores type flow schemas as `probatio`, HA's voluptuous replacement, which the code cannot satisfy on both cores, so only those errors appear there.
+
 ### Live tools (need a real account)
 
 Each tool prompts for the password with `getpass`, so it is never echoed or stored. You can also set `NWL_EMAIL` / `NWL_PASSWORD`, or pass `--email`. Output masks or omits identifiers, so it is safe to paste into an issue.
@@ -371,7 +377,7 @@ Use the live tools sparingly. Each run is a real login, and repeated failures tr
 - **HACS validation** is skipped while the repository is private, because `hacs/action` reads files over unauthenticated raw URLs. No checks are ignored: the `brands` check passes from `custom_components/northumbrian_water/brand/`.
 - **Lint and offline tests** runs `ruff check .`, `ruff format --check .` and `python tools/test_parsing.py` on Python 3.13, with only `aiohttp` and `ruff` installed.
 
-`.github/workflows/tests.yml` runs the pytest suite with coverage on push and pull requests, against the minimum core (`requirements_test.txt`) and the newest core with a `pytest-homeassistant-custom-component` release (pinned in the workflow; bump by hand).
+`.github/workflows/tests.yml` runs the pytest suite with coverage on push and pull requests, against the minimum core (`requirements_test.txt`) and the newest core with a `pytest-homeassistant-custom-component` release (pinned in the workflow; bump by hand). The minimum-core job also runs `mypy`.
 
 ## Releasing
 

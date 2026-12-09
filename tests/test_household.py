@@ -107,7 +107,11 @@ async def test_usage_per_person_and_band(
     for offset in range(2, 9):
         portal.days[_day(offset)] = make_day(_day(offset), litres_offset=20)
     mock_client.async_get_account_info.return_value = _account(occupiers=6)
-    await _refresh(hass, mock_config_entry)
+    # Those days were already settled, so a routine refresh would not fetch
+    # them again; a reload re-imports the whole window.
+    await hass.config_entries.async_reload(mock_config_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await async_wait_recording_done(hass)
     band = _state(hass, entity_registry, "usage_band")
     assert band.state == "above_average"
     assert band.attributes["average_up_to"] == 466

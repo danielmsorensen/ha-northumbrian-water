@@ -1189,6 +1189,7 @@ class NorthumbrianWaterClient:
 
     async def _prepare_account_locked(self, meter: MeterInfo) -> None:
         """Walk the account pages so the session is ready for usage calls."""
+        assert self._person_id is not None
         await self._request(
             "GET",
             EP_ACCOUNT_SUMMARY,
