@@ -109,9 +109,13 @@ The config entry is titled `Account Number <account number>` (with the meter ser
 | `sensor.*_billing_basis` | Diagnostic: `metered` or `unmetered` (billed on rateable value). |
 | `sensor.*_occupiers` | Diagnostic: household size the account records. |
 | `sensor.*_meter_reading` | Diagnostic: the meter's register in whole m³, as the smart-metering service last read it (about once a day, usually fresher than the hourly usage). Should match the dial. Not an Energy source. |
+| `sensor.*_usage_per_person` | Litres per person per day: the household's average over the last 7 complete days, divided by `occupiers`. |
+| `sensor.*_usage_band` | `low`, `average`, `above_average` or `high`: that household daily average against a table for its size. **Unofficial**, see below. |
 | `binary_sensor.*_supply_incident_near_home` | On while NWL lists a water supply incident in progress near the property, as the notification on your account page does. Attribute `incidents`: each one's `name`, `started` and `planned`. |
 
-The account sensors refresh with the usage, every 6 hours. If the portal's account details cannot be read they show unavailable; the usage import carries on regardless. If the meter is not commissioned, a repair issue explains why nothing is imported.
+The account sensors refresh with the usage, every 6 hours. If the portal's account details cannot be read they show unavailable; the usage import carries on regardless. If the meter is not commissioned, a repair issue explains why nothing is imported. If the account is closed, a repair issue asks you to remove the entry.
+
+The usage band table comes from the nwl.co.uk site's own JavaScript (`averageUsage`), which the site no longer calls. It is not a published Northumbrian Water benchmark, so treat it as a rough guide; the sensor carries `unofficial: true` and the limits it used as attributes. Both household sensors skip missing or partial days. NWL records five or more occupiers as 5, so for larger households `usage_per_person` reads high.
 
 The month and year sensors come from the portal's own monthly and yearly totals (the same figures as its usage graph), fetched each refresh, so they lag the meter by the same day or two as everything else. Their costs are the portal's sums of per-period rounded costs, so they can differ by a few pence from the cost statistic. If one of those calls fails, only its sensors go unknown; the statistics import is unaffected.
 

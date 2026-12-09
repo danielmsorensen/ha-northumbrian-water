@@ -37,3 +37,8 @@ def load_api() -> ModuleType:
 def load_statistics_plan() -> ModuleType:
     """Import and return the statistics_plan module."""
     return _load("nwl_statistics_plan", PACKAGE_DIR / "statistics_plan.py")
+
+
+def load_usage() -> ModuleType:
+    """Import and return the usage module, which is also free of HA imports."""
+    return _load("nwl_usage", PACKAGE_DIR / "usage.py")

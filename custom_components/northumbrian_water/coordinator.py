@@ -64,6 +64,7 @@ from .const import (
     UPDATE_INTERVAL_HOURS,
 )
 from .statistics_plan import LastStatistic, baseline_from_last, refresh_window_days
+from .usage import AVERAGE_DAYS, DailyAverage, daily_average
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,10 +72,12 @@ _LOGGER = logging.getLogger(__name__)
 ISSUE_METER_NOT_COMMISSIONED = "meter_not_commissioned"
 ISSUE_STALE_READINGS = "stale_readings"
 ISSUE_CURRENCY_MISMATCH = "currency_mismatch"
+ISSUE_ACCOUNT_CLOSED = "account_closed"
 ISSUE_KINDS = (
     ISSUE_METER_NOT_COMMISSIONED,
     ISSUE_STALE_READINGS,
     ISSUE_CURRENCY_MISMATCH,
+    ISSUE_ACCOUNT_CLOSED,
 )
 
 # The portal normally runs a day or two behind. A week with nothing new, while
@@ -146,6 +149,8 @@ class ImportResult:
     last_month_cost: float | None = None
     this_year_litres: float | None = None
     this_year_cost: float | None = None
+    # Household litres per day over the last week of complete days.
+    daily_average: DailyAverage | None = None
 
     latest_day: date | None = None
     latest_day_complete: bool = False
@@ -371,10 +376,56 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             alerts=alerts,
             account=account,
             meter_reading=meter_reading,
+            daily_average=await self._async_daily_average(readings),
             **periods,
         )
         self._async_fire_new_data(result)
         return result
+
+    async def _async_daily_average(
+        self, readings: list[HourlyReading]
+    ) -> DailyAverage | None:
+        """Average the last week of complete days.
+
+        A short lookback window may not reach a week back, so the hours before
+        it come from the statistics already stored. Those are not rewritten by
+        this refresh, so reading them straight after the queued write is safe.
+        """
+        hours = [(reading.start, reading.litres) for reading in readings]
+        newest_day = readings[-1].start.astimezone(SITE_TZ).date()
+        week_start = datetime.combine(
+            newest_day - timedelta(days=AVERAGE_DAYS), datetime.min.time(), SITE_TZ
+        )
+        if readings[0].start > week_start:
+            hours.extend(await self._async_stored_hours(week_start, readings[0].start))
+        return daily_average(hours, SITE_TZ)
+
+    async def _async_stored_hours(
+        self, start: datetime, end: datetime
+    ) -> list[tuple[datetime, float]]:
+        """Return the stored hourly litres from ``start`` up to ``end``."""
+        stats = await get_instance(self.hass).async_add_executor_job(
+            partial(
+                statistics_during_period,
+                self.hass,
+                start,
+                end,
+                {self.statistic_id},
+                "hour",
+                None,
+                {"state"},
+            )
+        )
+        hours: list[tuple[datetime, float]] = []
+        for row in stats.get(self.statistic_id) or []:
+            row_start, state = row.get("start"), row.get("state")
+            if state is None or row_start is None:
+                continue
+            if not isinstance(row_start, datetime):
+                row_start = datetime.fromtimestamp(row_start, UTC)
+            if row_start < end:
+                hours.append((row_start, float(state)))
+        return hours
 
     async def _async_fetch_periods(self) -> dict[str, float | None]:
         """Fetch this month, last month and this year from the portal.
@@ -574,7 +625,30 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         if account.location is not None:
             self.location = account.location
         self._update_meter_issue(account)
+        self._update_closed_issue(account)
         return account
+
+    def _update_closed_issue(self, account: AccountInfo) -> None:
+        """Raise a repair while the portal says the account is closed.
+
+        A closed account publishes no more usage, and only removing the entry
+        stops the refreshes. Left alone when the portal omits the account type.
+        """
+        if account.closed is None:
+            return
+        issue_id = issue_id_for(ISSUE_ACCOUNT_CLOSED, self.meter.meter_serial)
+        if not account.closed:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key=ISSUE_ACCOUNT_CLOSED,
+            translation_placeholders={"serial": self.meter.meter_serial},
+        )
 
     def _update_meter_issue(self, account: AccountInfo) -> None:
         """Raise a repair while the portal says the meter is not commissioned.

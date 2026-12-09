@@ -113,9 +113,21 @@ Account sensors come from `GetAccountDetails`, called once per refresh after the
 | `next_bill_date` | `Account.NextBillDueDate` | Date. |
 | `meter_status` | `Meters[serial].smartStatus` | Diagnostic enum: `COMM` → `commissioned`, `PEND` → `pending`, blank → `none`. Unknown code → unknown state, raw code in `status_code`. Attributes: status date, installed date, location. |
 | `billing_basis` | `Premise.Measured` | Diagnostic enum `metered` / `unmetered`. Attribute `rateable_value`. |
-| `occupiers` | `Account.NumberOfOccupiers` | Diagnostic. |
+| `occupiers` | `Account.NumberOfOccupiers` | Diagnostic. 5 means five or more. |
 
 The monetary sensors have no `state_class`: they are statements about the account, not measurements.
+
+`usage_per_person` and `usage_band` (`usage.py`, no HA imports) use the household's mean litres per day over the complete local days among the 7 ending at the newest complete day. Complete = every hour present (23 on the spring clock-change day; 24 on the autumn one, as the portal skips the repeated hour). Missing days are left out, not counted as zero. Hours before a short lookback window come from the stored statistic (`state` column). Per person = mean / `occupiers`. The band compares the **household** mean against `window.averageUsage(value, occupiers)` from the site's JS (litres/household/day, `<=` each limit; nothing on the site calls it, so unofficial):
+
+| Occupiers | low | average | above_average | high |
+| --- | --- | --- | --- | --- |
+| 1 | ≤110 | ≤192 | ≤367 | more |
+| 2 | ≤192 | ≤247 | ≤492 | more |
+| 3 | ≤260 | ≤342 | ≤602 | more |
+| 4 | ≤315 | ≤411 | ≤684 | more |
+| 5+ | ≤370 | ≤466 | ≤766 | more |
+
+Both are unavailable while the account details are; `usage_per_person` has `state_class: measurement` (a rate, which the Energy dashboard never offers, so nothing double-counts).
 
 `supply_incident` (binary sensor, `PROBLEM`) comes from `GetEvents` on its own hourly coordinator: incidents last hours, so the 6-hour import cycle would miss most. On when any event is in progress. Attribute `incidents`: `name`, `started` (ISO), `planned` (true/false/null), oldest first. Unavailable until an account read has supplied the premise location, or when the call fails. It does not use `NorthumbrianWaterEntity` (tied to the readings coordinator) but declares the same device.
 
@@ -130,6 +142,7 @@ Ids are `<kind>_<serial slug>`. None is fixable from HA; each clears itself when
 | `meter_not_commissioned` | `meter_status` is `pending` or `none`: the portal publishes no usage. An unknown status code leaves it as it was | `meter_status` is `commissioned` |
 | `stale_readings` | A successful refresh finds the newest imported hourly reading more than 7 days old. Not raised while nothing has been imported since start-up (new or uncommissioned meter) | A refresh imports a reading from the last 7 days |
 | `currency_mismatch` | A successful refresh finds the instance currency is not GBP | A successful refresh finds it is GBP |
+| `account_closed` | `Account.AccountType` is 3 (closed; the site's "SmartClosed"). Severity error: remove the entry. A missing account type leaves it as it was | The account type is anything else |
 
 A failed refresh never raises `stale_readings`: a portal outage shows as unavailable entities instead.
 
@@ -307,7 +320,8 @@ These use response shapes captured from the live site, and cover:
 - the account start date from `GetAccountDetails`
 - account classification (closed, landlord, no smart meter, no meter listed), leniency for missing or string-typed fields, and the reason shown when nothing can be imported
 - the refresh window after downtime (local-day gap, 90 day cap) and the baseline chosen from the newest stored statistic
-- account detail: balance sign, dates, meter status codes, billing basis, both field casings, failed status codes
+- account detail: balance sign, dates, meter status codes, billing basis, account type, both field casings, failed status codes
+- usage (`usage.py`): 7-day average of complete days incl. clock-change days and gaps, per person, band limits
 - meter register reads: newest wins regardless of order, empty window, failed status, malformed rows
 - monthly/yearly buckets from `tools/fixtures/period_usage.json` (null = none, period selection, month-so-far arithmetic)
 - premise location (grid reference, postcode) and that it stays out of `repr`
