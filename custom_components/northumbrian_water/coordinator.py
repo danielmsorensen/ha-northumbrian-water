@@ -45,11 +45,13 @@ from .api import (
     NWLAuthError,
     NWLError,
     NWLSessionError,
+    full_day_hours,
 )
 from .const import (
     CURRENCY_GBP,
     DEFAULT_INITIAL_DAYS,
     DOMAIN,
+    EVENT_NEW_DATA,
     INITIAL_RETRY_MINUTES,
     MAX_BACKFILL_DAYS,
     UPDATE_INTERVAL_HOURS,
@@ -112,6 +114,10 @@ class ImportResult:
     # None when the read failed or the last week holds none, so the entity
     # shows unavailable rather than a stale register.
     meter_reading: MeterReading | None = None
+
+    latest_day: date | None = None
+    latest_day_complete: bool = False
+    latest_day_estimated_hours: int | None = None
 
 
 IMPORT_IMPORTING = "importing"
@@ -198,6 +204,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._backfilled_from: datetime | None = None
         self._account_failing = False
         self._meter_reading_failing = False
+        self._last_full_day: date | None = None
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
@@ -303,11 +310,38 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # the session the readings just warmed.
         account = await self._async_fetch_account()
         meter_reading = await self._async_fetch_meter_reading()
-        return replace(
+        result = replace(
             self._summarise(readings, baseline, cost_baseline),
             alerts=alerts,
             account=account,
             meter_reading=meter_reading,
+        )
+        self._async_fire_new_data(result)
+        return result
+
+    def _async_fire_new_data(self, result: ImportResult) -> None:
+        """Fire EVENT_NEW_DATA once when a newer complete day is published.
+
+        Not fired for the day already complete at start-up, or every restart
+        would repeat it.
+        """
+        day = result.latest_day
+        if not result.latest_day_complete or day is None:
+            return
+        previous = self._last_full_day
+        if previous is not None and day <= previous:
+            return
+        self._last_full_day = day
+        if previous is None:
+            return
+        self.hass.bus.async_fire(
+            EVENT_NEW_DATA,
+            {
+                "entry_id": self.config_entry.entry_id if self.config_entry else None,
+                "day": day.isoformat(),
+                "litres": result.latest_day_litres,
+                "cost": result.latest_day_cost,
+            },
         )
 
     def _update_stale_issue(self, latest: datetime | None) -> None:
@@ -688,9 +722,17 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         hours_per_day: Counter[date] = Counter(
             reading.start.astimezone(SITE_TZ).date() for reading in readings
         )
-        complete = [day for day, hours in hours_per_day.items() if hours >= 24]
+        complete = [
+            day for day, hours in hours_per_day.items() if hours >= full_day_hours(day)
+        ]
         latest_day = max(complete) if complete else max(days)
         latest_day_litres = by_day[latest_day]
+        estimated_hours = sum(
+            1
+            for reading in readings
+            if reading.estimated
+            and reading.start.astimezone(SITE_TZ).date() == latest_day
+        )
         return ImportResult(
             statistic_id=self.statistic_id,
             cost_statistic_id=self.cost_statistic_id,
@@ -701,4 +743,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             latest_reading_start=latest.start,
             latest_day_litres=round(latest_day_litres, 1),
             total_litres=round(baseline + sum(r.litres for r in readings), 1),
+            latest_day=latest_day,
+            latest_day_complete=bool(complete),
+            latest_day_estimated_hours=estimated_hours,
         )

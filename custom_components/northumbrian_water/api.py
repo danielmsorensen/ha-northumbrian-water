@@ -100,7 +100,7 @@ import json
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -565,6 +565,32 @@ def _is_unauthorized(payload: Any) -> bool:
     if not isinstance(status, dict):
         return False
     return str(status.get("Code", "")).lower() == "unauthorized"
+
+
+def _is_estimated(reading_type: Any) -> bool:
+    """Return whether a row's ``ReadingType`` marks it as anything but actual.
+
+    A missing type counts as actual. A value that is not a number is treated as
+    an estimate rather than failing the whole refresh.
+    """
+    if reading_type is None:
+        return False
+    try:
+        return int(reading_type) != READING_TYPE_ACTUAL
+    except (TypeError, ValueError):
+        return True
+
+
+def full_day_hours(day: date) -> int:
+    """Return how many hourly rows a complete UK local ``day`` has.
+
+    That is the day's real length -- 23 hours when the clocks go forward, 24
+    normally -- except the 25 hour autumn day, for which the portal publishes
+    only 24 rows.
+    """
+    start = datetime.combine(day, time(), SITE_TZ).astimezone(UTC)
+    end = datetime.combine(day + timedelta(days=1), time(), SITE_TZ).astimezone(UTC)
+    return min(int((end - start).total_seconds() // 3600), 24)
 
 
 def _first(mapping: dict[str, Any], *keys: str) -> Any:
@@ -1402,8 +1428,7 @@ class NorthumbrianWaterClient:
                     start=start,
                     litres=float(litres),
                     cost=float(entry.get("MonetaryValue") or 0.0),
-                    estimated=reading_type is not None
-                    and int(reading_type) != READING_TYPE_ACTUAL,
+                    estimated=_is_estimated(reading_type),
                 )
             )
 
