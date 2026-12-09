@@ -331,6 +331,10 @@ pytest --cov=custom_components.northumbrian_water --cov-report=term-missing
 
 `requirements_test.txt` pins the core matching `hacs.json`'s minimum. Bump it together with that minimum.
 
+### Type checking
+
+The package is checked with `mypy --strict` (config in `pyproject.toml`), against the minimum core: in the same environment, `pip install mypy` then `mypy`. Newer cores type flow schemas as `probatio`, HA's voluptuous replacement, which the code cannot satisfy on both cores, so only those errors appear there.
+
 ### Live tools (need a real account)
 
 Each tool prompts for the password with `getpass`, so it is never echoed or stored. You can also set `NWL_EMAIL` / `NWL_PASSWORD`, or pass `--email`. Output masks or omits identifiers, so it is safe to paste into an issue.
@@ -359,7 +363,7 @@ Use the live tools sparingly. Each run is a real login, and repeated failures tr
 - **HACS validation** is skipped while the repository is private, because `hacs/action` reads files over unauthenticated raw URLs. No checks are ignored: the `brands` check passes from `custom_components/northumbrian_water/brand/`.
 - **Lint and offline tests** runs `ruff check .`, `ruff format --check .` and `python tools/test_parsing.py` on Python 3.13, with only `aiohttp` and `ruff` installed.
 
-`.github/workflows/tests.yml` runs the pytest suite with coverage on push and pull requests, against the minimum core (`requirements_test.txt`) and the newest core with a `pytest-homeassistant-custom-component` release (pinned in the workflow; bump by hand).
+`.github/workflows/tests.yml` runs the pytest suite with coverage on push and pull requests, against the minimum core (`requirements_test.txt`) and the newest core with a `pytest-homeassistant-custom-component` release (pinned in the workflow; bump by hand). The minimum-core job also runs `mypy`.
 
 ## Releasing
 

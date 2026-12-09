@@ -15,8 +15,8 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from typing import Any, TypedDict, cast
 
-from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
@@ -28,6 +28,8 @@ from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import update_coordinator
+from homeassistant.helpers.recorder import get_instance
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -89,12 +91,9 @@ STALE_READINGS_DAYS = 7
 
 # UpdateFailedUnreachable (HA 2026.12) logs "is unavailable" at info rather
 # than error. Older cores lack it; plain UpdateFailed behaves as before.
-try:
-    from homeassistant.helpers.update_coordinator import (
-        UpdateFailedUnreachable as _UpdateFailedUnreachable,
-    )
-except ImportError:  # pragma: no cover - cores older than 2026.12
-    _UpdateFailedUnreachable = UpdateFailed
+_UpdateFailedUnreachable: type[UpdateFailed] = getattr(
+    update_coordinator, "UpdateFailedUnreachable", UpdateFailed
+)
 
 # Home Assistant 2025.2 replaced the has_mean flag with a mean_type enum. Both
 # spellings are accepted here so the integration works either side of that.
@@ -119,8 +118,20 @@ _HAS_UNIT_CLASS = "unit_class" in (
 )
 
 
-def _unit_class_metadata(unit_class: str | None) -> dict[str, object]:
-    return {"unit_class": unit_class} if _HAS_UNIT_CLASS else {}
+def _metadata(
+    name: str, statistic_id: str, unit: str, unit_class: str | None
+) -> StatisticMetaData:
+    """Return sum-statistic metadata in the spelling this core accepts."""
+    metadata: dict[str, Any] = {
+        **_MEAN_METADATA,
+        "has_sum": True,
+        "name": name,
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        **({"unit_class": unit_class} if _HAS_UNIT_CLASS else {}),
+        "unit_of_measurement": unit,
+    }
+    return cast(StatisticMetaData, metadata)
 
 
 @dataclass(slots=True)
@@ -156,6 +167,17 @@ class ImportResult:
     latest_day: date | None = None
     latest_day_complete: bool = False
     latest_day_estimated_hours: int | None = None
+
+
+class PeriodTotals(TypedDict):
+    """The portal's own period totals, as ``ImportResult`` fields."""
+
+    this_month_litres: float | None
+    this_month_cost: float | None
+    last_month_litres: float | None
+    last_month_cost: float | None
+    this_year_litres: float | None
+    this_year_cost: float | None
 
 
 IMPORT_IMPORTING = "importing"
@@ -406,7 +428,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._async_fire_new_data(result)
         return result
 
-    async def _async_fetch_periods(self) -> dict[str, float | None]:
+    async def _async_fetch_periods(self) -> PeriodTotals:
         """Fetch this month, last month and this year from the portal.
 
         The monthly endpoint never returns the current month, but the yearly
@@ -421,15 +443,17 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         last_month_start = (month_start - timedelta(days=1)).replace(day=1)
 
         # Every key is set, so a failed call clears the previous refresh's value.
-        values: dict[str, float | None] = {
-            f"{period}_{unit}": None
-            for period in ("this_month", "last_month", "this_year")
-            for unit in ("litres", "cost")
-        }
+        values = PeriodTotals(
+            this_month_litres=None,
+            this_month_cost=None,
+            last_month_litres=None,
+            last_month_cost=None,
+            this_year_litres=None,
+            this_year_cost=None,
+        )
 
-        def store(prefix: str, bucket: PeriodUsage | None) -> None:
-            values[f"{prefix}_litres"] = bucket.litres if bucket else 0.0
-            values[f"{prefix}_cost"] = round(bucket.cost, 2) if bucket else 0.0
+        def totals(bucket: PeriodUsage | None) -> tuple[float, float]:
+            return (bucket.litres, round(bucket.cost, 2)) if bucket else (0.0, 0.0)
 
         year = await self._async_period_call(
             "this year", self.client.async_get_yearly(self.meter, year_start)
@@ -446,13 +470,17 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # No bucket from a successful call means nothing used (or published)
         # yet in a running period, but no data at all for a finished month.
         if year is not None:
-            store("this_year", select_period(year, today.year))
+            values["this_year_litres"], values["this_year_cost"] = totals(
+                select_period(year, today.year)
+            )
         if month is not None:
-            store("this_month", select_period(month, today.year))
+            values["this_month_litres"], values["this_month_cost"] = totals(
+                select_period(month, today.year)
+            )
         if last is not None:
             bucket = select_period(last, last_month_start.year, last_month_start.month)
             if bucket:
-                store("last_month", bucket)
+                values["last_month_litres"], values["last_month_cost"] = totals(bucket)
         return values
 
     async def _async_period_call(
@@ -799,15 +827,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self, readings: list[HourlyReading], baseline: float
     ) -> None:
         """Write the window as external statistics."""
-        metadata: StatisticMetaData = {
-            **_MEAN_METADATA,  # type: ignore[typeddict-item]
-            "has_sum": True,
-            "name": f"Water consumption ({self.meter.meter_serial})",
-            "source": DOMAIN,
-            "statistic_id": self.statistic_id,
-            **_unit_class_metadata(_UNIT_CLASS_VOLUME),  # type: ignore[typeddict-item]
-            "unit_of_measurement": UnitOfVolume.LITERS,
-        }
+        metadata = _metadata(
+            f"Water consumption ({self.meter.meter_serial})",
+            self.statistic_id,
+            UnitOfVolume.LITERS,
+            _UNIT_CLASS_VOLUME,
+        )
 
         running = baseline
         statistics: list[StatisticData] = []
@@ -845,15 +870,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         inventing a unit rate, which would go stale at the next tariff change.
         """
 
-        metadata: StatisticMetaData = {
-            **_MEAN_METADATA,  # type: ignore[typeddict-item]
-            "has_sum": True,
-            "name": f"Water cost ({self.meter.meter_serial})",
-            "source": DOMAIN,
-            "statistic_id": self.cost_statistic_id,
-            **_unit_class_metadata(_UNIT_CLASS_NONE),  # type: ignore[typeddict-item]
-            "unit_of_measurement": CURRENCY_GBP,
-        }
+        metadata = _metadata(
+            f"Water cost ({self.meter.meter_serial})",
+            self.cost_statistic_id,
+            CURRENCY_GBP,
+            _UNIT_CLASS_NONE,
+        )
 
         running = baseline
         statistics: list[StatisticData] = []
