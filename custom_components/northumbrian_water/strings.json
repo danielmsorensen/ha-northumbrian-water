@@ -172,6 +172,17 @@
       },
       "occupiers": {
         "name": "Occupiers"
+      },
+      "meter_reading": {
+        "name": "Meter reading",
+        "state_attributes": {
+          "read_time": {
+            "name": "Read time"
+          },
+          "read_type": {
+            "name": "Read type"
+          }
+        }
       }
     }
   },

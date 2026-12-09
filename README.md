@@ -89,6 +89,7 @@ The config entry is titled `Account Number <account number>` (with the meter ser
 | `sensor.*_meter_status` | Diagnostic: `commissioned`, `pending` or `none` (no smart status). The portal only publishes usage for a commissioned meter. |
 | `sensor.*_billing_basis` | Diagnostic: `metered` or `unmetered` (billed on rateable value). |
 | `sensor.*_occupiers` | Diagnostic: household size the account records. |
+| `sensor.*_meter_reading` | Diagnostic: the meter's register in whole m³, as the smart-metering service last read it (about once a day, usually fresher than the hourly usage). Should match the dial. Not an Energy source. |
 
 The account sensors refresh with the usage, every 6 hours. If the portal's account details cannot be read they show unavailable; the usage import carries on regardless. If the meter is not commissioned, a repair issue explains why nothing is imported.
 

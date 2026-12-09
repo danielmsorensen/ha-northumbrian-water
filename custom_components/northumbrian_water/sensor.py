@@ -24,7 +24,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import NorthumbrianWaterConfigEntry
-from .api import METER_STATUSES, AccountInfo
+from .api import METER_STATUSES, AccountInfo, MeterReading
 from .const import CURRENCY_GBP
 from .coordinator import IMPORT_STATES, ImportResult, NorthumbrianWaterCoordinator
 from .entity import NorthumbrianWaterEntity
@@ -194,6 +194,7 @@ async def async_setup_entry(
         [
             *(NorthumbrianWaterSensor(coordinator, desc) for desc in SENSORS),
             NorthumbrianWaterImportSensor(coordinator),
+            NorthumbrianWaterMeterReadingSensor(coordinator),
             *(
                 NorthumbrianWaterAccountSensor(coordinator, desc)
                 for desc in ACCOUNT_SENSORS
@@ -315,3 +316,50 @@ class NorthumbrianWaterAccountSensor(NorthumbrianWaterEntity, SensorEntity):
         if account is None or self.entity_description.attributes_fn is None:
             return None
         return self.entity_description.attributes_fn(account)
+
+
+class NorthumbrianWaterMeterReadingSensor(NorthumbrianWaterEntity, SensorEntity):
+    """The meter's register, as the smart-metering service last read it.
+
+    Whole cubic metres about once a day, so too coarse for usage history, but
+    it matches the dial and shows the meter is still reporting.
+    """
+
+    _attr_translation_key = "meter_reading"
+    _attr_device_class = SensorDeviceClass.WATER
+    _attr_native_unit_of_measurement = UnitOfVolume.CUBIC_METERS
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_suggested_display_precision = 0
+    # Deliberately no state_class: the Energy dashboard already gets this
+    # meter's consumption as external statistics, and offering the register
+    # as a second source would let it be counted twice.
+
+    def __init__(self, coordinator: NorthumbrianWaterCoordinator) -> None:
+        super().__init__(coordinator, "meter_reading")
+
+    @property
+    def _reading(self) -> MeterReading | None:
+        data = self.coordinator.data
+        return data.meter_reading if data else None
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while no recent register read can be had."""
+        return super().available and self._reading is not None
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the register in cubic metres."""
+        reading = self._reading
+        return reading.cubic_metres if reading else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return when the register was read, and the portal's read type."""
+        reading = self._reading
+        if reading is None:
+            return None
+        return {
+            "read_time": reading.read_time.isoformat(),
+            "read_type": reading.read_type,
+        }

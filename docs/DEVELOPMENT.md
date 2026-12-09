@@ -35,6 +35,8 @@ config entry ──► NorthumbrianWaterClient (api.py)       one aiohttp sessio
                 ├─ alert status (failure → alerts None, refresh still succeeds)
                 ├─ GetAccountDetails → AccountInfo (billing, meter status); failure only
                 │    makes the account sensors unavailable
+                ├─ GetMDMMeterReads → newest register read; failure only makes
+                │    the meter reading sensor unavailable
                 └─ ImportResult ──► sensors, binary sensors
 ```
 
@@ -79,6 +81,7 @@ A day with no data is simply absent. A failed request aborts the **whole** refre
 | `last_reading_time` | Start of newest imported hour | Diagnostic, disabled by default. |
 | `history_import` | `coordinator.progress`, updated after every day fetched | Diagnostic, **enabled**. Enum `importing` / `complete` / `retrying` / `failed`. Attributes `progress` (%), `days_done`, `days_total`, `estimated_finish` (from the mean time per day so far), `next_attempt` (after a failure). Always available, so a failed refresh still shows. |
 | `hours_in_last_import` | Row count of last window | Diagnostic, disabled by default. `MEASUREMENT`. Attributes: `statistic_id`, `cost_statistic_id`, `days_with_data`. |
+| `meter_reading` | Newest `GetMDMMeterReads` read of the last 7 days, m³ | Diagnostic. No `state_class`, so it is never a second Energy source. Unavailable if the call fails or the week holds no read. Attributes `read_time`, `read_type`. |
 
 "Complete day" matters because during BST the newest local day often holds only a single hour. The newest partial day is used only when no complete day exists yet.
 
@@ -203,6 +206,14 @@ Captured 2026-12-09. `accountDetailField` carries each section twice, as `Accoun
 - `Payment.AccountBalance` is negative when the account is in **credit**. The website shows the same figure unsigned, next to "Why is my account in credit?".
 - `Meters[].LastRead` is the last *billing* read, not the live register. It can be months old.
 - `GetBillsPayments` (transaction history, newest first) and `GetPaymentPlan` (instalment schedule) exist, but the account detail already carries the latest of each.
+### Meter register reads
+
+`POST /api/Customer/GetMDMMeterReads` with `{badgeNumberField, startTimeField, endTimeField, estimatesField: "Y"}`, times as JavaScript `toISOString()`. It needs the session but **no** `Id_token`. Captured 2026-12-09:
+
+- `processResponse.{spId, mrId, meterReads[], Status.{Code, Message}}`, `Code` `"0"` on success. Rows carry both field casings.
+- Row: `startDateTime` (`...Z`, UTC), `read` (integer m³), `readType` (`"60"` routine; `"35"` seen on the newest read). Newest first.
+- About one read a day, the newest stamped today 00:00 UTC, so it is fresher than the hourly usage. Whole cubic metres make it far too coarse for statistics.
+- `Meters[].LastRead` in the account detail is a different, older billing read.
 
 ### Other granularities
 
@@ -257,6 +268,7 @@ These use response shapes captured from the live site, and cover:
 - account classification (closed, landlord, no smart meter, no meter listed), leniency for missing or string-typed fields, and the reason shown when nothing can be imported
 - the refresh window after downtime (local-day gap, 90 day cap) and the baseline chosen from the newest stored statistic
 - account detail: balance sign, dates, meter status codes, billing basis, both field casings, failed status codes
+- meter register reads: newest wins regardless of order, empty window, failed status, malformed rows
 
 The script exits non-zero if any check fails. Add a case here whenever parsing changes.
 

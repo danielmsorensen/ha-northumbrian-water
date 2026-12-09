@@ -38,6 +38,7 @@ from .api import (
     AlertStatus,
     HourlyReading,
     MeterInfo,
+    MeterReading,
     NorthumbrianWaterClient,
     NWLApiError,
     NWLAuthError,
@@ -97,6 +98,9 @@ class ImportResult:
     # None when the account call failed, so the account entities show
     # unavailable rather than stale or empty figures.
     account: AccountInfo | None = None
+    # None when the read failed or the last week holds none, so the entity
+    # shows unavailable rather than a stale register.
+    meter_reading: MeterReading | None = None
 
 
 IMPORT_IMPORTING = "importing"
@@ -182,6 +186,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # portal had nothing newer, the next refresh would only repeat it.
         self._backfilled_from: datetime | None = None
         self._account_failing = False
+        self._meter_reading_failing = False
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
@@ -265,7 +270,10 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             )
             result = self.data or ImportResult(statistic_id=self.statistic_id)
             return replace(
-                result, alerts=alerts, account=await self._async_fetch_account()
+                result,
+                alerts=alerts,
+                account=await self._async_fetch_account(),
+                meter_reading=await self._async_fetch_meter_reading(),
             )
 
         baseline = await self._async_baseline_sum(
@@ -279,11 +287,40 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # After the writes, so a failure here cannot cost the import, and on
         # the session the readings just warmed.
         account = await self._async_fetch_account()
+        meter_reading = await self._async_fetch_meter_reading()
         return replace(
             self._summarise(readings, baseline, cost_baseline),
             alerts=alerts,
             account=account,
+            meter_reading=meter_reading,
         )
+
+    async def _async_fetch_meter_reading(self) -> MeterReading | None:
+        """Fetch the meter register, or None if the portal fails.
+
+        A portal failure here must not fail the refresh: the statistics import
+        is done and is what the Energy dashboard depends on. Logged
+        once when it starts failing and once when it recovers.
+        """
+        try:
+            reading = await self.client.async_get_meter_reading(self.meter)
+        except NWLError as err:
+            # Info, once, per Home Assistant's log-when-unavailable rule: the
+            # entity already shows the outage.
+            log = _LOGGER.debug if self._meter_reading_failing else _LOGGER.info
+            log(
+                "Could not read the register of meter %s: %s",
+                self.meter.meter_serial,
+                err,
+            )
+            self._meter_reading_failing = True
+            return None
+        if self._meter_reading_failing:
+            _LOGGER.info(
+                "The register of meter %s is readable again", self.meter.meter_serial
+            )
+        self._meter_reading_failing = False
+        return reading
 
     async def _async_fetch_account(self) -> AccountInfo | None:
         """Fetch billing and meter facts, or None if the portal fails.
