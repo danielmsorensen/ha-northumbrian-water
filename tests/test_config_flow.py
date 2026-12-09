@@ -17,6 +17,7 @@ from custom_components.northumbrian_water.api import (
     NWLSessionError,
 )
 from custom_components.northumbrian_water.const import (
+    CONF_COST_STATISTIC,
     CONF_LOOKBACK_DAYS,
     CONF_METER_SERIAL,
     DOMAIN,
@@ -233,7 +234,7 @@ async def test_reauth_meter_missing(
 async def test_options_flow(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
-    """The lookback window can be changed and is stored as an int."""
+    """The lookback window (stored as an int) and cost statistic can be changed."""
     mock_config_entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
@@ -241,7 +242,10 @@ async def test_options_flow(
     assert result["step_id"] == "init"
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_LOOKBACK_DAYS: 21.0}
+        result["flow_id"], {CONF_LOOKBACK_DAYS: 21.0, CONF_COST_STATISTIC: False}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert mock_config_entry.options == {CONF_LOOKBACK_DAYS: 21}
+    assert mock_config_entry.options == {
+        CONF_LOOKBACK_DAYS: 21,
+        CONF_COST_STATISTIC: False,
+    }
