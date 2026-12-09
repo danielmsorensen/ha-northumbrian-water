@@ -45,3 +45,6 @@ INITIAL_RETRY_MINUTES = 15
 
 # Fired once when a newer complete day of readings is published.
 EVENT_NEW_DATA = f"{DOMAIN}_new_data"
+# Supply incidents come and go within hours, so they are polled on their own,
+# shorter cycle. One small request, no login.
+INCIDENT_UPDATE_INTERVAL_MINUTES = 60

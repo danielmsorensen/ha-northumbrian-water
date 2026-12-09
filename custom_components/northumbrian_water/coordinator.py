@@ -25,7 +25,7 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -48,6 +48,8 @@ from .api import (
     NWLError,
     NWLSessionError,
     PeriodUsage,
+    PremiseLocation,
+    SupplyIncident,
     full_day_hours,
     select_period,
 )
@@ -56,6 +58,7 @@ from .const import (
     DEFAULT_INITIAL_DAYS,
     DOMAIN,
     EVENT_NEW_DATA,
+    INCIDENT_UPDATE_INTERVAL_MINUTES,
     INITIAL_RETRY_MINUTES,
     MAX_BACKFILL_DAYS,
     UPDATE_INTERVAL_HOURS,
@@ -229,6 +232,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._meter_reading_failing = False
         self._last_full_day: date | None = None
         self._period_failures: set[str] = set()
+        # The property's grid reference from the last account read, for the
+        # incident lookup. Kept when a later account read fails.
+        self.location: PremiseLocation | None = None
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
@@ -556,6 +562,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 self.meter.meter_serial,
             )
         self._account_failing = False
+        if account.location is not None:
+            self.location = account.location
         self._update_meter_issue(account)
         return account
 
@@ -862,3 +870,53 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             latest_day_complete=bool(complete),
             latest_day_estimated_hours=estimated_hours,
         )
+
+
+class NorthumbrianWaterIncidentCoordinator(DataUpdateCoordinator[list[SupplyIncident]]):
+    """Polls the supply incidents the portal lists near the property.
+
+    Separate from the readings import: incidents start and end within hours, so
+    the six-hour import cycle would report most of them late or not at all. The
+    call needs no login and is small, and a failure here leaves the import
+    untouched.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: ConfigEntry,
+        client: NorthumbrianWaterClient,
+        readings: NorthumbrianWaterCoordinator,
+    ) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=config_entry,
+            name=f"{DOMAIN} {readings.meter.meter_serial} incidents",
+            update_interval=timedelta(minutes=INCIDENT_UPDATE_INTERVAL_MINUTES),
+        )
+        self.client = client
+        self.meter = readings.meter
+        self._readings = readings
+
+    @callback
+    def async_readings_updated(self) -> None:
+        """Poll as soon as an account read first supplies the location.
+
+        The history import runs in the background after setup, so the location
+        is not known when this coordinator is created.
+        """
+        if self.data is None and self._readings.location is not None:
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_request_refresh(), f"{self.name} first poll"
+            )
+
+    async def _async_update_data(self) -> list[SupplyIncident]:
+        location = self._readings.location
+        if location is None:
+            # No grid reference yet, or the portal has none for the property.
+            raise UpdateFailed("The property's location is not known")
+        try:
+            return await self.client.async_get_supply_incidents(location)
+        except NWLError as err:
+            raise UpdateFailed(str(err)) from err

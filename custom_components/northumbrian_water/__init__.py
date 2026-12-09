@@ -32,7 +32,12 @@ from .const import (
     DEFAULT_LOOKBACK_DAYS,
     DOMAIN,
 )
-from .coordinator import ISSUE_KINDS, NorthumbrianWaterCoordinator, issue_id_for
+from .coordinator import (
+    ISSUE_KINDS,
+    NorthumbrianWaterCoordinator,
+    NorthumbrianWaterIncidentCoordinator,
+    issue_id_for,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +50,7 @@ class NorthumbrianWaterData:
 
     client: NorthumbrianWaterClient
     coordinator: NorthumbrianWaterCoordinator
+    incidents: NorthumbrianWaterIncidentCoordinator
 
 
 type NorthumbrianWaterConfigEntry = ConfigEntry[NorthumbrianWaterData]
@@ -95,7 +101,17 @@ async def async_setup_entry(
         write_cost=entry.options.get(CONF_COST_STATISTIC, DEFAULT_COST_STATISTIC),
     )
 
-    entry.runtime_data = NorthumbrianWaterData(client=client, coordinator=coordinator)
+    # No refresh here: it needs the location from the background import below,
+    # so its first poll follows that import. A failure only leaves the incident
+    # sensor unavailable until the next poll.
+    incidents = NorthumbrianWaterIncidentCoordinator(hass, entry, client, coordinator)
+    entry.async_on_unload(
+        coordinator.async_add_listener(incidents.async_readings_updated)
+    )
+
+    entry.runtime_data = NorthumbrianWaterData(
+        client=client, coordinator=coordinator, incidents=incidents
+    )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # The login above has proven the credentials and the account. The history

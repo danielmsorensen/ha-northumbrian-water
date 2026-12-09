@@ -9,12 +9,12 @@ This is the technical companion to the user-facing [README](../README.md). It co
 | `custom_components/northumbrian_water/api.py` | Standalone portal client. No Home Assistant imports, so the tools can load it directly. |
 | `custom_components/northumbrian_water/coordinator.py` | `DataUpdateCoordinator` that fetches the window and writes external statistics. |
 | `custom_components/northumbrian_water/sensor.py` | The summary and diagnostic sensors, and the history import status. |
-| `custom_components/northumbrian_water/binary_sensor.py` | Leak and high usage alerts. |
+| `custom_components/northumbrian_water/binary_sensor.py` | Leak and high usage alerts, supply incident near home. |
 | `custom_components/northumbrian_water/entity.py` | Base entity: unique id and device info. |
 | `custom_components/northumbrian_water/sensor.py` | Usage summary, account (billing and meter) and diagnostic sensors. |
 | `custom_components/northumbrian_water/config_flow.py` | Setup, meter picker, reauth, and the options flow (lookback days). |
 | `custom_components/northumbrian_water/diagnostics.py` | Diagnostics download, with credentials and identifiers redacted. |
-| `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), first-import retry (15 minutes). |
+| `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), first-import retry (15 minutes), incident poll (60 minutes). |
 | `custom_components/northumbrian_water/statistics_plan.py` | Pure, HA-free decisions for each refresh: how far back to fetch and which sum to continue from. |
 | `custom_components/northumbrian_water/brand/` | Icons and logos that HA 2026.3+ serves directly. Keep the `@2x` icons: HA's fallback for `dark_icon@2x.png` skips `dark_icon.png`, so without them dark mode shows the navy icon. |
 | `tools/` | Offline parsing tests and live diagnostic scripts (see [Testing](#testing)). |
@@ -33,12 +33,18 @@ config entry ──► NorthumbrianWaterClient (api.py)       one aiohttp sessio
                 ├─ async_add_external_statistics  → northumbrian_water:water_<serial>       (L)
                 ├─ async_add_external_statistics  → northumbrian_water:water_cost_<serial>  (GBP)
                 ├─ alert status (failure → alerts None, refresh still succeeds)
-                ├─ GetAccountDetails → AccountInfo (billing, meter status); failure only
-                │    makes the account sensors unavailable
+                ├─ GetAccountDetails → AccountInfo (billing, meter status, location);
+                │    failure only makes the account sensors unavailable
                 ├─ GetMDMMeterReads → newest register read; failure only makes
                 │    the meter reading sensor unavailable
                 └─ ImportResult ──► sensors, binary sensors
+                        │ .location (last known premise grid reference); listener
+                        ▼ triggers the first poll once known
+              NorthumbrianWaterIncidentCoordinator      every 60 min
+                └─ page load (token) + GetEvents → [SupplyIncident] ──► binary sensor
 ```
+
+The incident coordinator is not refreshed at setup: it needs the location, which arrives with the background history import. A listener on the readings coordinator triggers its first poll once the location is known. A failure only leaves its sensor unavailable.
 
 ### Setup
 
@@ -110,6 +116,8 @@ Account sensors come from `GetAccountDetails`, called once per refresh after the
 | `occupiers` | `Account.NumberOfOccupiers` | Diagnostic. |
 
 The monetary sensors have no `state_class`: they are statements about the account, not measurements.
+
+`supply_incident` (binary sensor, `PROBLEM`) comes from `GetEvents` on its own hourly coordinator: incidents last hours, so the 6-hour import cycle would miss most. On when any event is in progress. Attribute `incidents`: `name`, `started` (ISO), `planned` (true/false/null), oldest first. Unavailable until an account read has supplied the premise location, or when the call fails. It does not use `NorthumbrianWaterEntity` (tied to the readings coordinator) but declares the same device.
 
 Unique ids are `<serial>_<key>`, and the device identifier is `(northumbrian_water, <serial>)`.
 
@@ -222,6 +230,20 @@ Captured 2026-12-09. `accountDetailField` carries each section twice, as `Accoun
 - About one read a day, the newest stamped today 00:00 UTC, so it is fresher than the hourly usage. Whole cubic metres make it far too coarse for statistics.
 - `Meters[].LastRead` in the account detail is a different, older billing read.
 
+### Supply incidents (`GetEvents`)
+
+Captured 2026-12-09, anonymous session. No login needed.
+
+1. `GET /check-your-area/` (any page works; the token is in the site layout). Sets `.AspNetCore.Antiforgery.*` and session cookies. Scrape `<input id="VerificationToken" type="hidden" value="…">` (`parse_verification_token`).
+2. `POST /api/ActivityManagement/GetEvents` with header `RequestVerificationToken: <token>` and the usual XHR headers. Body, as the account page sends it: `{area: "N", postcode, lat: 0, lng: 0, easting, northing, recLimit}`.
+   - `easting` / `northing` = `Premise.GisX` / `GisY` (OS grid metres, digit strings). `postcode` = last comma part of `Premise.PropertyAddress`. Without a grid reference the site geocodes the address with Google; the client does not, and the sensor stays unavailable.
+   - No token, or a token without the cookie from the same page load → HTTP 400 `ProblemDetails`. The client reuses its token and fetches a new one once when a call fails.
+3. Response: `{"Event": null, "Status": null, …}` when nothing is near. Per the site's JS (`initUiEventRequest`), `Event[]` rows have `ID, name, dateStarted, closed, planned`; shown when `dateStarted <= now && closed == "0"`. No live incident was found to confirm the populated shape (10 towns checked); `parse_supply_incidents` follows the JS and treats a naive `dateStarted` as UK time.
+
+The location is private: `PremiseLocation` hides its fields from `repr`, the request body is never logged, and diagnostics show only whether a location is known.
+
+The public check-your-area page uses `GetIYASummary` instead (`{area, postcode, lat, lng, radius, recLimit}` → `Works[0].Roadwork[]`, `Events[0].Event[]`, `WaterQualityZones`, `Status.Code` `"400"` = outside NWL). Not used: it needs lat/lng, and road works are not supply incidents.
+
 ### Other granularities
 
 `GetDailyWaterUsage`, `GetWeeklyWaterUsage`, `GetMonthlyWaterUsage` and `GetYearlyWaterUsage` take the same payload and return the same row shape. The site sends `StartDate` = the account start (`accountField.startDateField`), not a date far in the past. Empty answers are the JSON literal `null`. Captured 2026-12-09 (winter, so UTC vs UK local bucketing is unverified for these; daily is UTC, see below). Samples: `tools/fixtures/period_usage.json`.
@@ -288,6 +310,9 @@ These use response shapes captured from the live site, and cover:
 - account detail: balance sign, dates, meter status codes, billing basis, both field casings, failed status codes
 - meter register reads: newest wins regardless of order, empty window, failed status, malformed rows
 - monthly/yearly buckets from `tools/fixtures/period_usage.json` (null = none, period selection, month-so-far arithmetic)
+- premise location (grid reference, postcode) and that it stays out of `repr`
+- anti-forgery token scraping from page HTML
+- `GetEvents`: the captured empty answer, open/closed/future/incomplete events, naive and offset stamps, failure bodies
 
 The script exits non-zero if any check fails. Add a case here whenever parsing changes.
 

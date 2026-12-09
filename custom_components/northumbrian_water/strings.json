@@ -84,6 +84,14 @@
       },
       "high_usage": {
         "name": "High usage alert"
+      },
+      "supply_incident": {
+        "name": "Supply incident near home",
+        "state_attributes": {
+          "incidents": {
+            "name": "Incidents"
+          }
+        }
       }
     },
     "sensor": {
