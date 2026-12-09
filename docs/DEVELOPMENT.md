@@ -56,7 +56,7 @@ The portal publishes readings a day or two late, so there is no live value to re
 - Each statistic takes its own baseline. The window follows the older of the two newest rows, so neither is left with a gap.
 - The cost sum is rounded to 2 dp at each step so float error never shows as fractions of a penny.
 - Metadata sets `mean_type` (HA 2025.2+) or the older `has_mean` flag, whichever the core supports, and `unit_class` (`"volume"` for litres, `None` for currency). From 2026.11 a write without `unit_class` is refused.
-- If the instance currency is not GBP a warning is logged, because the Energy dashboard will not accept the cost statistic.
+- If the instance currency is not GBP, a `currency_mismatch` repair issue is raised, because the Energy dashboard will not accept the cost statistic.
 
 ### Refresh window
 
@@ -112,11 +112,15 @@ Unique ids are `<serial>_<key>`, and the device identifier is `(northumbrian_wat
 
 ### Repair issues
 
-| Issue id | Raised when | Cleared when |
-| --- | --- | --- |
-| `meter_not_commissioned_<serial slug>` | `meter_status` is `pending` or `none`: the portal publishes no usage | `meter_status` is `commissioned`, or the entry is removed |
+Ids are `<kind>_<serial slug>`. None is fixable from HA; each clears itself when its condition goes, and `async_remove_entry` deletes them with the entry.
 
-Not fixable from HA; an unknown status code leaves the issue as it was.
+| Kind | Raised when | Cleared when |
+| --- | --- | --- |
+| `meter_not_commissioned` | `meter_status` is `pending` or `none`: the portal publishes no usage. An unknown status code leaves it as it was | `meter_status` is `commissioned` |
+| `stale_readings` | A successful refresh finds the newest imported hourly reading more than 7 days old. Not raised while nothing has been imported since start-up (new or uncommissioned meter) | A refresh imports a reading from the last 7 days |
+| `currency_mismatch` | A successful refresh finds the instance currency is not GBP | A successful refresh finds it is GBP |
+
+A failed refresh never raises `stale_readings`: a portal outage shows as unavailable entities instead.
 
 ### Error model
 
