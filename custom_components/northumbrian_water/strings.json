@@ -29,6 +29,14 @@
         "data_description": {
           "password": "Your current nwl.co.uk password. Several wrong attempts lock the portal account behind a CAPTCHA."
         }
+      },
+      "reconfigure": {
+        "title": "Change login",
+        "description": "Sign in with the nwl.co.uk login that should be used for meter {meter_serial} from now on. The entry, its device and its statistics are kept.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
       }
     },
     "error": {
@@ -40,11 +48,13 @@
       "account_closed": "This account is closed. Northumbrian Water no longer shows its usage.",
       "landlord_account": "Landlord accounts can't see daily usage on the portal, so this integration can't import it.",
       "no_supported_meter": "None of the accounts on this login has a smart meter with usage data.",
-      "unknown": "Unexpected error. Check the Home Assistant log."
+      "unknown": "Unexpected error. Check the Home Assistant log.",
+      "meter_not_on_login": "That login does not list this entry's meter. To track a different meter, add the integration again instead."
     },
     "abort": {
       "already_configured": "This meter is already set up.",
       "reauth_successful": "Signed in again successfully.",
+      "reconfigure_successful": "Login changed successfully.",
       "wrong_account": "Those credentials are for a different meter than the one this entry tracks."
     },
     "create_entry": {

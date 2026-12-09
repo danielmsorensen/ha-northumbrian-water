@@ -133,6 +133,7 @@ logger:
 Then download diagnostics from the integration's overflow menu; identifiers are redacted.
 
 - **"Sign-in was refused"** - check the credentials on the website first. After several failed attempts the portal requires a CAPTCHA that this integration cannot answer; wait, then sign in on the website to clear it. If your password changes, Home Assistant prompts you to sign in again.
+- **Changing the login** - to switch to another email address, open the integration's overflow menu (⋮) and choose **Reconfigure**. The new login must list the same meter. The entry, its device and its statistics are kept.
 - **"This account has no smart meter"** (or closed / landlord) during setup - the portal shows no usage for that account, so there is nothing to import. See [Supported accounts](#supported-accounts).
 - **No data in the Energy dashboard** - check `sensor.*_hours_in_last_import`. If it is 0, the portal has not published anything yet for the window.
 - **Repairs: "No new water readings"** - the portal has published nothing for this meter for a week while sign-in still works. Check the usage page on nwl.co.uk; if it is empty there too, contact Northumbrian Water. Clears itself when readings return.
