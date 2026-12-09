@@ -73,4 +73,20 @@ async def async_get_config_entry_diagnostics(
                 len(incidents.data) if incidents.data is not None else None
             ),
         },
+        # Counts only: None where the call failed.
+        "billing": {
+            "transactions": (
+                len(data.transactions)
+                if data and data.transactions is not None
+                else None
+            ),
+            "transaction_types": (
+                sorted({item.kind for item in data.transactions if item.kind})
+                if data and data.transactions is not None
+                else None
+            ),
+            "instalments": (
+                len(data.instalments) if data and data.instalments is not None else None
+            ),
+        },
     }

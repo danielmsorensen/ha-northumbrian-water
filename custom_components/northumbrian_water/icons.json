@@ -41,6 +41,12 @@
       "last_month_cost": {
         "default": "mdi:cash"
       },
+      "last_payment": {
+        "default": "mdi:cash-check"
+      },
+      "last_payment_date": {
+        "default": "mdi:calendar-check"
+      },
       "meter_reading": {
         "default": "mdi:counter"
       },

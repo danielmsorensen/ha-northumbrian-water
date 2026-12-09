@@ -102,7 +102,8 @@ The config entry is titled `NWL meter <last 4 characters of the serial>`, so scr
 | `binary_sensor.*_leak_alert` | On while the portal reports a suspected leak. The same alert the NWL app sends. |
 | `binary_sensor.*_high_usage_alert` | On while the portal reports unusually high consumption. |
 | `sensor.*_account_balance` | Account balance in GBP. **Positive means in credit**, as the website shows it; negative means money owed. |
-| `sensor.*_next_payment` / `sensor.*_next_payment_date` | Next Direct Debit or instalment amount and date. |
+| `sensor.*_next_payment` / `sensor.*_next_payment_date` | Next Direct Debit or instalment amount and date. If you pay by instalments, `next_payment` also lists the plan's upcoming `instalments` (due date and amount) and their total, `plan_remaining`. |
+| `sensor.*_last_payment` / `sensor.*_last_payment_date` | Amount and date of your most recent payment in the last ~13 months, with `payment_method` (e.g. Direct debit) as an attribute. |
 | `sensor.*_last_bill` | Amount of the last bill, with its period start and end as attributes. |
 | `sensor.*_next_bill_date` | When the next bill is due. |
 | `sensor.*_meter_status` | Diagnostic: `commissioned`, `pending` or `none` (no smart status). The portal only publishes usage for a commissioned meter. |
@@ -113,7 +114,7 @@ The config entry is titled `NWL meter <last 4 characters of the serial>`, so scr
 | `sensor.*_usage_band` | `low`, `average`, `above_average` or `high`: that household daily average against a table for its size. **Unofficial**, see below. |
 | `binary_sensor.*_supply_incident_near_home` | On while NWL lists a water supply incident in progress near the property, as the notification on your account page does. Attribute `incidents`: each one's `name`, `started` and `planned`. |
 
-The account sensors refresh with the usage, every 6 hours. If the portal's account details cannot be read they show unavailable; the usage import carries on regardless. If the meter is not commissioned, a repair issue explains why nothing is imported. If the account is closed, a repair issue asks you to remove the entry.
+The account sensors refresh with the usage, every 6 hours. If the portal's account details or payment history cannot be read, the affected sensors show unavailable; the usage import carries on regardless. If the meter is not commissioned, a repair issue explains why nothing is imported. If the account is closed, a repair issue asks you to remove the entry.
 
 The usage band table comes from the nwl.co.uk site's own JavaScript (`averageUsage`), which the site no longer calls. It is not a published Northumbrian Water benchmark, so treat it as a rough guide; the sensor carries `unofficial: true` and the limits it used as attributes. Both household sensors skip missing or partial days. NWL records five or more occupiers as 5, so for larger households `usage_per_person` reads high.
 

@@ -41,6 +41,7 @@ from .api import (
     AccountInfo,
     AlertStatus,
     HourlyReading,
+    Instalment,
     MeterInfo,
     MeterReading,
     NorthumbrianWaterClient,
@@ -52,6 +53,7 @@ from .api import (
     PeriodUsage,
     PremiseLocation,
     SupplyIncident,
+    Transaction,
     full_day_hours,
     select_period,
 )
@@ -168,6 +170,10 @@ class ImportResult:
     this_year_cost: float | None = None
     # Household litres per day over the last week of complete days.
     daily_average: DailyAverage | None = None
+    # Bills and payments, newest first, and the payment plan's instalments;
+    # each None when its call failed.
+    transactions: list[Transaction] | None = None
+    instalments: list[Instalment] | None = None
 
     latest_day: date | None = None
     latest_day_complete: bool = False
@@ -271,6 +277,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # portal had nothing newer, the next refresh would only repeat it.
         self._backfilled_from: datetime | None = None
         self._account_failing = False
+        self._billing_failing = False
         self._meter_reading_failing = False
         self._last_full_day: date | None = None
         self._period_failures: set[str] = set()
@@ -401,6 +408,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 account=await self._async_fetch_account(),
                 meter_reading=await self._async_fetch_meter_reading(),
                 **await self._async_fetch_periods(),
+                **await self._async_fetch_billing(),
             )
 
         baseline = await self._async_baseline_sum(
@@ -430,9 +438,42 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             meter_reading=meter_reading,
             daily_average=await self._async_daily_average(readings),
             **periods,
+            **await self._async_fetch_billing(),
         )
         self._async_fire_new_data(result)
         return result
+
+    async def _async_fetch_billing(self) -> dict[str, Any]:
+        """Fetch payment history and plan; None for each call that fails.
+
+        Like the account details, a failure here must not fail the refresh,
+        and is logged once when it starts and once when it recovers.
+        """
+        failures: list[str] = []
+        transactions: list[Transaction] | None = None
+        instalments: list[Instalment] | None = None
+        try:
+            transactions = await self.client.async_get_transactions(self.meter)
+        except NWLError as err:
+            failures.append(f"payments: {err}")
+        try:
+            instalments = await self.client.async_get_payment_plan(self.meter)
+        except NWLError as err:
+            failures.append(f"payment plan: {err}")
+        if failures:
+            log = _LOGGER.debug if self._billing_failing else _LOGGER.info
+            log(
+                "Could not read billing history for meter %s (%s)",
+                self.meter.meter_serial,
+                "; ".join(failures),
+            )
+        elif self._billing_failing:
+            _LOGGER.info(
+                "Billing history is readable again for meter %s",
+                self.meter.meter_serial,
+            )
+        self._billing_failing = bool(failures)
+        return {"transactions": transactions, "instalments": instalments}
 
     async def _async_daily_average(
         self, readings: list[HourlyReading]
