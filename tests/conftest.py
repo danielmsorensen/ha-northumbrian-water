@@ -18,9 +18,13 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.northumbrian_water.api import (
+    METER_STATUS_COMMISSIONED,
     SITE_TZ,
+    AccountInfo,
+    AlertStatus,
     HourlyReading,
     MeterInfo,
+    MeterReading,
 )
 from custom_components.northumbrian_water.const import (
     CONF_ACCOUNT_ID,
@@ -123,6 +127,22 @@ def mock_client(portal: FakePortal) -> Generator[MagicMock]:
     client.async_discover_meters = AsyncMock(return_value=[METER])
     client.async_bind_account = AsyncMock()
     client.async_get_hourly = AsyncMock(side_effect=portal.get_hourly)
+    client.async_get_alert_status = AsyncMock(
+        return_value=AlertStatus(leak=False, high_usage=False, codes=())
+    )
+    client.async_get_account_info = AsyncMock(
+        return_value=AccountInfo(balance=12.34, meter_status=METER_STATUS_COMMISSIONED)
+    )
+    client.async_get_meter_reading = AsyncMock(
+        return_value=MeterReading(
+            cubic_metres=123.456,
+            read_time=datetime(2026, 1, 18, 23, 0, tzinfo=SITE_TZ),
+            read_type="60",
+        )
+    )
+    # Period totals: no buckets, so those sensors read 0.
+    client.async_get_yearly = AsyncMock(return_value=[])
+    client.async_get_monthly = AsyncMock(return_value=[])
     with (
         patch(
             "custom_components.northumbrian_water.NorthumbrianWaterClient",

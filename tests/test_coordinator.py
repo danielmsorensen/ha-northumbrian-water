@@ -22,6 +22,7 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
@@ -32,9 +33,11 @@ from custom_components.northumbrian_water.api import (
     HourlyReading,
     NWLApiError,
 )
-from custom_components.northumbrian_water.const import CONF_LOOKBACK_DAYS
+from custom_components.northumbrian_water.const import CONF_LOOKBACK_DAYS, DOMAIN
 from custom_components.northumbrian_water.coordinator import (
+    ISSUE_CURRENCY_MISMATCH,
     cost_statistic_id_for,
+    issue_id_for,
     statistic_id_for,
 )
 
@@ -57,7 +60,7 @@ async def _setup(
     freezer.move_to(NOW)
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     await async_wait_recording_done(hass)
 
 
@@ -213,18 +216,24 @@ async def test_failed_refresh_keeps_statistics(
     assert await _rows(hass, STAT_ID) == before
 
 
-async def test_non_gbp_currency_warns(
+async def test_non_gbp_currency_repair(
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
     mock_client: MagicMock,
     mock_config_entry: MockConfigEntry,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Cost is still written in GBP, with a warning, on a non-GBP instance."""
+    """Cost is still written in GBP on a non-GBP instance, with a repair issue."""
+    issue_id = issue_id_for(ISSUE_CURRENCY_MISMATCH, METER.meter_serial)
     await _setup(hass, mock_config_entry, freezer)
-    hass.config.currency = "EUR"
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
 
+    hass.config.currency = "EUR"
     await _refresh(hass, mock_config_entry)
 
-    assert "bills in GBP but this Home Assistant uses EUR" in caplog.text
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is not None
     assert await _rows(hass, COST_ID)
+
+    hass.config.currency = "GBP"
+    await _refresh(hass, mock_config_entry)
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None

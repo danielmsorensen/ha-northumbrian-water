@@ -17,7 +17,7 @@ from custom_components.northumbrian_water.api import (
     NWLAuthError,
     NWLSessionError,
 )
-from custom_components.northumbrian_water.const import DOMAIN
+from custom_components.northumbrian_water.const import DOMAIN, INITIAL_RETRY_MINUTES
 from custom_components.northumbrian_water.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -33,7 +33,8 @@ async def _setup(
     freezer.move_to(NOW)
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    # The history import runs as a background task after setup returns.
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_setup_and_unload(
@@ -64,28 +65,60 @@ async def test_setup_and_unload(
         (NWLApiError("boom"), ConfigEntryState.SETUP_RETRY),
     ],
 )
-@pytest.mark.parametrize("failing_call", ["async_bind_account", "async_get_hourly"])
 async def test_setup_errors(
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
     mock_client: MagicMock,
     mock_config_entry: MockConfigEntry,
-    failing_call: str,
     error: Exception,
     state: ConfigEntryState,
 ) -> None:
-    """Portal errors during bind or first refresh map to the right entry state."""
-    getattr(mock_client, failing_call).side_effect = error
+    """Portal errors while binding the account map to the right entry state."""
+    mock_client.async_bind_account.side_effect = error
 
     await _setup(hass, mock_config_entry, freezer)
 
     assert mock_config_entry.state is state
-    reauth_flows = [
-        flow
+    assert _reauth_started(hass) is (state is ConfigEntryState.SETUP_ERROR)
+
+
+@pytest.mark.parametrize(
+    ("error", "reauth"),
+    [
+        (NWLSessionError("dropped"), False),
+        (NWLAuthError("refused"), True),
+        (NWLApiError("boom"), False),
+    ],
+)
+async def test_first_import_errors(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    error: Exception,
+    reauth: bool,
+) -> None:
+    """The background first import fails without failing setup.
+
+    Transient errors retry soon; refused credentials start reauth.
+    """
+    mock_client.async_get_hourly.side_effect = error
+
+    await _setup(hass, mock_config_entry, freezer)
+
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    coordinator = mock_config_entry.runtime_data.coordinator
+    assert coordinator.last_update_success is False
+    assert _reauth_started(hass) is reauth
+    if not reauth:
+        assert coordinator.update_interval == timedelta(minutes=INITIAL_RETRY_MINUTES)
+
+
+def _reauth_started(hass: HomeAssistant) -> bool:
+    return any(
+        flow["context"]["source"] == SOURCE_REAUTH
         for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
-        if flow["context"]["source"] == SOURCE_REAUTH
-    ]
-    assert bool(reauth_flows) is (state is ConfigEntryState.SETUP_ERROR)
+    )
 
 
 async def test_sensors(
