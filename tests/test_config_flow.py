@@ -231,6 +231,95 @@ async def test_reauth_meter_missing(
     assert result["reason"] == "reauth_successful"
 
 
+NEW_LOGIN = {CONF_EMAIL: " new@example.com ", CONF_PASSWORD: "new-password"}
+
+
+async def test_reconfigure(
+    hass: HomeAssistant, mock_client: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """The login can be changed while the entry keeps its meter."""
+    mock_config_entry.add_to_hass(hass)
+
+    result = await mock_config_entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    assert result["description_placeholders"]["meter_serial"] == METER.meter_serial
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], NEW_LOGIN
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert mock_config_entry.unique_id == METER.meter_serial
+    assert mock_config_entry.data == {
+        **ENTRY_DATA,
+        CONF_EMAIL: "new@example.com",
+        CONF_PASSWORD: "new-password",
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (NWLAuthError("refused"), "invalid_auth"),
+        (NWLSessionError("dropped"), "cannot_connect"),
+        (NWLApiError("boom"), "cannot_connect"),
+        (KeyError("Accounts"), "unknown"),
+    ],
+)
+async def test_reconfigure_errors_recover(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    error: Exception,
+    expected: str,
+) -> None:
+    """Reconfigure shows errors on the form and recovers on retry."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.async_login.side_effect = error
+
+    result = await mock_config_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], NEW_LOGIN
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": expected}
+    assert mock_config_entry.data == ENTRY_DATA
+
+    mock_client.async_login.side_effect = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], NEW_LOGIN
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+
+
+async def test_reconfigure_meter_not_on_login(
+    hass: HomeAssistant, mock_client: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """A login that does not list the entry's meter is refused."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.async_discover_meters.return_value = [OTHER_METER]
+
+    result = await mock_config_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], NEW_LOGIN
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "meter_not_on_login"}
+    assert mock_config_entry.data == ENTRY_DATA
+
+    mock_client.async_discover_meters.return_value = [OTHER_METER, METER]
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], NEW_LOGIN
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert mock_config_entry.data[CONF_EMAIL] == "new@example.com"
+
+
 async def test_options_flow(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
