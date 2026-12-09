@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
+from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -46,7 +47,9 @@ from .api import (
     NWLConnectionError,
     NWLError,
     NWLSessionError,
+    PeriodUsage,
     full_day_hours,
+    select_period,
 )
 from .const import (
     CURRENCY_GBP,
@@ -124,6 +127,13 @@ class ImportResult:
     # None when the read failed or the last week holds none, so the entity
     # shows unavailable rather than a stale register.
     meter_reading: MeterReading | None = None
+    # The portal's own period totals. None when that call failed this refresh.
+    this_month_litres: float | None = None
+    this_month_cost: float | None = None
+    last_month_litres: float | None = None
+    last_month_cost: float | None = None
+    this_year_litres: float | None = None
+    this_year_cost: float | None = None
 
     latest_day: date | None = None
     latest_day_complete: bool = False
@@ -218,6 +228,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._account_failing = False
         self._meter_reading_failing = False
         self._last_full_day: date | None = None
+        self._period_failures: set[str] = set()
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
@@ -320,6 +331,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 alerts=alerts,
                 account=await self._async_fetch_account(),
                 meter_reading=await self._async_fetch_meter_reading(),
+                **await self._async_fetch_periods(),
             )
 
         baseline = await self._async_baseline_sum(
@@ -338,14 +350,81 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # the session the readings just warmed.
         account = await self._async_fetch_account()
         meter_reading = await self._async_fetch_meter_reading()
+        periods = await self._async_fetch_periods()
         result = replace(
             self._summarise(readings, baseline, cost_baseline),
             alerts=alerts,
             account=account,
             meter_reading=meter_reading,
+            **periods,
         )
         self._async_fire_new_data(result)
         return result
+
+    async def _async_fetch_periods(self) -> dict[str, float | None]:
+        """Fetch this month, last month and this year from the portal.
+
+        The monthly endpoint never returns the current month, but the yearly
+        one counts the current year up to the newest day and treats
+        ``StartDate`` as an inclusive lower bound, so asking it for the year
+        from the 1st of this month gives this month so far. Each call fails on
+        its own: its sensors go unknown and nothing else is affected.
+        """
+        today = datetime.now(SITE_TZ).date()
+        year_start = today.replace(month=1, day=1)
+        month_start = today.replace(day=1)
+        last_month_start = (month_start - timedelta(days=1)).replace(day=1)
+
+        # Every key is set, so a failed call clears the previous refresh's value.
+        values: dict[str, float | None] = {
+            f"{period}_{unit}": None
+            for period in ("this_month", "last_month", "this_year")
+            for unit in ("litres", "cost")
+        }
+
+        def store(prefix: str, bucket: PeriodUsage | None) -> None:
+            values[f"{prefix}_litres"] = bucket.litres if bucket else 0.0
+            values[f"{prefix}_cost"] = round(bucket.cost, 2) if bucket else 0.0
+
+        year = await self._async_period_call(
+            "this year", self.client.async_get_yearly(self.meter, year_start)
+        )
+        month = year
+        if month_start != year_start:
+            month = await self._async_period_call(
+                "this month", self.client.async_get_yearly(self.meter, month_start)
+            )
+        last = await self._async_period_call(
+            "last month", self.client.async_get_monthly(self.meter, last_month_start)
+        )
+
+        # No bucket from a successful call means nothing used (or published)
+        # yet in a running period, but no data at all for a finished month.
+        if year is not None:
+            store("this_year", select_period(year, today.year))
+        if month is not None:
+            store("this_month", select_period(month, today.year))
+        if last is not None:
+            bucket = select_period(last, last_month_start.year, last_month_start.month)
+            if bucket:
+                store("last_month", bucket)
+        return values
+
+    async def _async_period_call(
+        self, name: str, call: Awaitable[list[PeriodUsage]]
+    ) -> list[PeriodUsage] | None:
+        """Await one period call; a failure is logged once, not raised."""
+        try:
+            buckets = await call
+        except NWLError as err:
+            if name not in self._period_failures:
+                _LOGGER.info("Could not fetch %s's usage total: %s", name, err)
+            self._period_failures.add(name)
+            return None
+        if name in self._period_failures:
+            _LOGGER.info("Fetching %s's usage total works again", name)
+            self._period_failures.discard(name)
+        return buckets
 
     def _async_fire_new_data(self, result: ImportResult) -> None:
         """Fire EVENT_NEW_DATA once when a newer complete day is published.

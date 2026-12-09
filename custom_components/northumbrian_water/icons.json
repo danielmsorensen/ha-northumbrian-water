@@ -32,6 +32,9 @@
       "last_full_day_cost": {
         "default": "mdi:cash"
       },
+      "last_month_cost": {
+        "default": "mdi:cash"
+      },
       "meter_reading": {
         "default": "mdi:counter"
       },
@@ -54,6 +57,12 @@
       },
       "occupiers": {
         "default": "mdi:account-group-outline"
+      },
+      "this_month_cost": {
+        "default": "mdi:cash"
+      },
+      "this_year_cost": {
+        "default": "mdi:cash"
       }
     }
   }
