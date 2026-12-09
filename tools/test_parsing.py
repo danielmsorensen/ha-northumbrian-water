@@ -7,14 +7,17 @@ These need no credentials and no network access:
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from typing import Self
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import aiohttp
 from _load_api import load_api, load_statistics_plan
 
 _api = load_api()
@@ -23,6 +26,7 @@ refresh_window_days = _plan.refresh_window_days
 baseline_from_last = _plan.baseline_from_last
 LastStatistic = _plan.LastStatistic
 NorthumbrianWaterClient = _api.NorthumbrianWaterClient
+NWLConnectionError = _api.NWLConnectionError
 _decode_jwt_expiry = _api._decode_jwt_expiry
 _is_unauthorized = _api._is_unauthorized
 _loads = _api._loads
@@ -868,6 +872,62 @@ def test_meter_reading_failures() -> None:
     check("malformed rows skipped", reading.cubic_metres, 7.0)
 
 
+class _FakeResponse:
+    def __init__(self, status: int, body: str) -> None:
+        self.status = status
+        self._body = body
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def text(self) -> str:
+        return self._body
+
+
+class _FakeSession:
+    """Raises ``error`` on request, or answers with ``response``."""
+
+    cookie_jar = ()
+
+    def __init__(
+        self, error: Exception | None = None, response: _FakeResponse | None = None
+    ) -> None:
+        self._error = error
+        self._response = response
+
+    def request(self, *args: object, **kwargs: object) -> _FakeResponse:
+        if self._error is not None:
+            raise self._error
+        assert self._response is not None
+        return self._response
+
+
+def _request_error(session: _FakeSession) -> Exception | None:
+    client = NorthumbrianWaterClient(session, "user@example.invalid", "x")
+    try:
+        asyncio.run(client._request_text("GET", "/api/Test"))
+    except Exception as err:  # noqa: BLE001 - the type is what is checked
+        return err
+    return None
+
+
+def test_connection_errors() -> None:
+    """Timeouts and connection failures are told apart from portal faults."""
+    print("connection errors")
+    for name, error in (
+        ("timeout", TimeoutError()),
+        ("connection", aiohttp.ClientConnectionError("refused")),
+    ):
+        err = _request_error(_FakeSession(error=error))
+        check(f"{name} is NWLConnectionError", type(err), NWLConnectionError)
+        check(f"{name} is still NWLApiError", isinstance(err, NWLApiError), True)
+    err = _request_error(_FakeSession(response=_FakeResponse(500, "boom")))
+    check("HTTP 500 is NWLApiError", type(err), NWLApiError)
+
+
 def main() -> int:
     for test in (
         test_hourly_summer,
@@ -895,6 +955,7 @@ def main() -> int:
         test_account_errors_and_casing,
         test_meter_reading,
         test_meter_reading_failures,
+        test_connection_errors,
     ):
         test()
         print()

@@ -50,11 +50,27 @@ The button opens this repository in HACS on your own Home Assistant, which cover
 
 Setup discovers the account, premise and meter serial automatically. If the login covers more than one meter you get to pick one; add the integration again to track another.
 
+### Setup parameters
+
+| Parameter | What it is for |
+| --- | --- |
+| Email address | The email you sign in to nwl.co.uk with. Identifies the login whose meters are listed. |
+| Password | Your nwl.co.uk password. Stored in Home Assistant so it can sign in again whenever the portal session expires. |
+
+### Options
+
+Under the integration's **Configure** button:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| Days to re-import on every refresh | 10 | Rolling window re-imported each refresh, 2 to 60. See [How it behaves](#how-it-behaves). |
+| Import water cost | On | Writes the cost statistic. Turn off if you pay by rateable value (smart meter fitted but not billed on it): the portal still prices each hour, but that is not what you pay. Off stops new cost data; existing cost history is kept, not deleted. |
+
 ### Add it to the Energy dashboard
 
 Go to **Settings > Dashboards > Energy > Water consumption > Add water source** and pick **Water consumption (&lt;meter serial&gt;)**, the statistic whose id is `northumbrian_water:water_<meter serial>`. It is in litres.
 
-When it then offers to track costs, pick **Use an entity tracking the total costs**, then select **Water cost (&lt;meter serial&gt;)** (`northumbrian_water:water_cost_<meter serial>`). Despite the option's wording this is a statistic, not an entity. The portal returns a cost alongside every hourly reading, so this is the supplier's own figure rather than a rate guessed at locally, and it stays correct when the tariff changes.
+When it then offers to track costs, pick **Use an entity tracking the total costs**, then select **Water cost (&lt;meter serial&gt;)** (`northumbrian_water:water_cost_<meter serial>`). Despite the option's wording this is a statistic, not an entity. The portal returns a cost alongside every hourly reading, so this is the supplier's own figure rather than a rate guessed at locally, and it stays correct when the tariff changes. If you pay by rateable value, skip cost tracking and turn off **Import water cost** (see [Options](#options)).
 
 Pick the *statistics* above, not one of this integration's sensors. The consumption history is not an entity (see [What it creates](#what-it-creates)). The data goes straight into the statistics tables. The sensors are deliberately set up so the Energy dashboard does not offer them as a source.
 
@@ -118,6 +134,13 @@ automation:
             Water on {{ trigger.event.data.day }}:
             {{ trigger.event.data.litres }} L, £{{ trigger.event.data.cost }}
 ```
+
+## Removal
+
+1. Go to **Settings > Devices & services > Northumbrian Water**, open the entry's overflow menu (⋮) and choose **Delete**.
+2. To remove the code too, uninstall it from HACS (or delete `config/custom_components/northumbrian_water`), then restart Home Assistant.
+
+Deleting the entry stops imports and removes the device and sensors. The history already imported stays in the statistics tables, so remove the water source from the Energy dashboard if you no longer want it shown.
 
 ## Troubleshooting
 
