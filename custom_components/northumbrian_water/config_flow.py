@@ -9,6 +9,8 @@ from typing import Any
 import aiohttp
 import voluptuous as vol
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    SOURCE_RECONFIGURE,
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
@@ -18,6 +20,7 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -35,10 +38,12 @@ from .api import (
 from .const import (
     CONF_ACCOUNT_ID,
     CONF_ADDRESS,
+    CONF_COST_STATISTIC,
     CONF_LOOKBACK_DAYS,
     CONF_METER_SERIAL,
     CONF_PERSON_ID,
     CONF_PREMISE_ID,
+    DEFAULT_COST_STATISTIC,
     DEFAULT_LOOKBACK_DAYS,
     DOMAIN,
 )
@@ -54,7 +59,7 @@ STEP_USER_SCHEMA = vol.Schema(
 
 
 class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle the setup and reauthentication flows."""
+    """Handle the setup, reauthentication and reconfiguration flows."""
 
     VERSION = 1
 
@@ -161,11 +166,14 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_ADDRESS: meter.address,
         }
 
-        if self.source == "reauth":
+        if self.source in (SOURCE_REAUTH, SOURCE_RECONFIGURE):
             self._abort_if_unique_id_mismatch(reason="wrong_account")
-            return self.async_update_reload_and_abort(
-                self._get_reauth_entry(), data=data
+            entry = (
+                self._get_reauth_entry()
+                if self.source == SOURCE_REAUTH
+                else self._get_reconfigure_entry()
             )
+            return self.async_update_reload_and_abort(entry, data=data)
 
         self._abort_if_unique_id_configured()
         return self.async_create_entry(title=self._title_for(meter), data=data)
@@ -217,6 +225,41 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the login, keeping the entry and its statistics.
+
+        Reauth reuses the stored email, so this is the only way to move the
+        meter to a different login. The new login must still list this
+        entry's meter, or the statistics would be continued by another one.
+        """
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            self._email = user_input[CONF_EMAIL].strip()
+            self._password = user_input[CONF_PASSWORD]
+            errors = await self._async_discover(self._email, self._password)
+            if not errors:
+                stored_serial = entry.data[CONF_METER_SERIAL]
+                meter = next(
+                    (m for m in self._meters if m.meter_serial == stored_serial), None
+                )
+                if meter is None:
+                    errors = {"base": "meter_not_on_login"}
+                else:
+                    return await self._async_create(meter)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_USER_SCHEMA,
+                {CONF_EMAIL: self._email or entry.data[CONF_EMAIL]},
+            ),
+            description_placeholders={"meter_serial": entry.data[CONF_METER_SERIAL]},
+            errors=errors,
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -227,10 +270,10 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class NorthumbrianWaterOptionsFlow(OptionsFlowWithReload):
-    """Let the lookback window be tuned after setup.
+    """Let the lookback window and cost statistic be changed after setup.
 
     OptionsFlowWithReload reloads the entry itself when the options change,
-    which is how the new lookback window takes effect; the update listener
+    which is how new options take effect; the update listener
     that used to do it is deprecated for exactly this case.
     """
 
@@ -240,21 +283,25 @@ class NorthumbrianWaterOptionsFlow(OptionsFlowWithReload):
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(
-                data={CONF_LOOKBACK_DAYS: int(user_input[CONF_LOOKBACK_DAYS])}
+                data={
+                    CONF_LOOKBACK_DAYS: int(user_input[CONF_LOOKBACK_DAYS]),
+                    CONF_COST_STATISTIC: bool(user_input[CONF_COST_STATISTIC]),
+                }
             )
 
-        current = self.config_entry.options.get(
-            CONF_LOOKBACK_DAYS, DEFAULT_LOOKBACK_DAYS
-        )
+        options = self.config_entry.options
+        lookback = options.get(CONF_LOOKBACK_DAYS, DEFAULT_LOOKBACK_DAYS)
+        cost = options.get(CONF_COST_STATISTIC, DEFAULT_COST_STATISTIC)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_LOOKBACK_DAYS, default=current): NumberSelector(
+                    vol.Required(CONF_LOOKBACK_DAYS, default=lookback): NumberSelector(
                         NumberSelectorConfig(
                             min=2, max=60, step=1, mode=NumberSelectorMode.BOX
                         )
-                    )
+                    ),
+                    vol.Required(CONF_COST_STATISTIC, default=cost): BooleanSelector(),
                 }
             ),
         )

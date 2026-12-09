@@ -222,6 +222,10 @@ class NWLAccountNotSupportedError(NWLApiError):
         self.reason = reason
 
 
+class NWLConnectionError(NWLApiError):
+    """The portal could not be reached at all (timeout or connection error)."""
+
+
 @dataclass(frozen=True, slots=True)
 class MeterInfo:
     """Identifiers needed to query usage for one meter."""
@@ -846,9 +850,9 @@ class NorthumbrianWaterClient:
                 if response.status >= 400:
                     raise NWLApiError(f"{path} failed (HTTP {response.status})")
         except TimeoutError as err:
-            raise NWLApiError(f"{path} timed out") from err
+            raise NWLConnectionError(f"{path} timed out") from err
         except aiohttp.ClientError as err:
-            raise NWLApiError(f"{path} failed: {err}") from err
+            raise NWLConnectionError(f"{path} failed: {err}") from err
 
         if not text.strip():
             raise NWLApiError(f"{path} returned an empty body")

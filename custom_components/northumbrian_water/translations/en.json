@@ -29,6 +29,14 @@
         "data_description": {
           "password": "Your current nwl.co.uk password. Several wrong attempts lock the portal account behind a CAPTCHA."
         }
+      },
+      "reconfigure": {
+        "title": "Change login",
+        "description": "Sign in with the nwl.co.uk login that should be used for meter {meter_serial} from now on. The entry, its device and its statistics are kept.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
       }
     },
     "error": {
@@ -40,11 +48,13 @@
       "account_closed": "This account is closed. Northumbrian Water no longer shows its usage.",
       "landlord_account": "Landlord accounts can't see daily usage on the portal, so this integration can't import it.",
       "no_supported_meter": "None of the accounts on this login has a smart meter with usage data.",
-      "unknown": "Unexpected error. Check the Home Assistant log."
+      "unknown": "Unexpected error. Check the Home Assistant log.",
+      "meter_not_on_login": "That login does not list this entry's meter. To track a different meter, add the integration again instead."
     },
     "abort": {
       "already_configured": "This meter is already set up.",
       "reauth_successful": "Signed in again successfully.",
+      "reconfigure_successful": "Login changed successfully.",
       "wrong_account": "Those credentials are for a different meter than the one this entry tracks."
     },
     "create_entry": {
@@ -57,10 +67,12 @@
         "title": "Options",
         "description": "Readings are published a day or two late and are occasionally corrected afterwards. Each refresh re-imports this many days so late arrivals are picked up.",
         "data": {
-          "lookback_days": "Days to re-import on every refresh"
+          "lookback_days": "Days to re-import on every refresh",
+          "cost_statistic": "Import water cost"
         },
         "data_description": {
-          "lookback_days": "2 to 60. Each day is one portal request, so a longer window catches older corrections but makes every refresh slower."
+          "lookback_days": "2 to 60. Each day is one portal request, so a longer window catches older corrections but makes every refresh slower.",
+          "cost_statistic": "Writes the portal's hourly cost as a statistic for the Energy dashboard. Turn off if you pay by rateable value, where that cost is notional. Turning it off stops new cost data; past cost history is kept."
         }
       }
     }

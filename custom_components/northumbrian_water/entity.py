@@ -5,6 +5,7 @@ from __future__ import annotations
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api import BASE_URL
 from .const import DOMAIN
 from .coordinator import NorthumbrianWaterCoordinator
 
@@ -24,4 +25,5 @@ class NorthumbrianWaterEntity(CoordinatorEntity[NorthumbrianWaterCoordinator]):
             name=f"NWL Water Meter ({serial})",
             model="Smart water meter",
             serial_number=serial,
+            configuration_url=f"{BASE_URL}/account/",
         )
