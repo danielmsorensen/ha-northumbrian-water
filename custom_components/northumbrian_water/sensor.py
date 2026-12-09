@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -24,6 +24,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import NorthumbrianWaterConfigEntry
+from .api import METER_STATUSES, AccountInfo
 from .const import CURRENCY_GBP
 from .coordinator import IMPORT_STATES, ImportResult, NorthumbrianWaterCoordinator
 from .entity import NorthumbrianWaterEntity
@@ -82,6 +83,102 @@ SENSORS: tuple[NWLSensorDescription, ...] = (
     ),
 )
 
+
+def _iso(day: date | None) -> str | None:
+    return day.isoformat() if day else None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NWLAccountSensorDescription(SensorEntityDescription):
+    """Describes a sensor fed by the account's billing and meter details."""
+
+    value_fn: Callable[[AccountInfo], float | int | str | date | None]
+    attributes_fn: Callable[[AccountInfo], dict[str, Any]] | None = None
+
+
+# Billing figures carry no state_class: they are statements the portal makes
+# about the account, not measurements, and long-term statistics of them would
+# mean nothing.
+ACCOUNT_SENSORS: tuple[NWLAccountSensorDescription, ...] = (
+    NWLAccountSensorDescription(
+        key="account_balance",
+        translation_key="account_balance",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY_GBP,
+        suggested_display_precision=2,
+        # Positive is credit, as the website shows it.
+        value_fn=lambda account: account.balance,
+    ),
+    NWLAccountSensorDescription(
+        key="next_payment",
+        translation_key="next_payment",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY_GBP,
+        suggested_display_precision=2,
+        value_fn=lambda account: account.next_payment_amount,
+    ),
+    NWLAccountSensorDescription(
+        key="next_payment_date",
+        translation_key="next_payment_date",
+        device_class=SensorDeviceClass.DATE,
+        value_fn=lambda account: account.next_payment_date,
+    ),
+    NWLAccountSensorDescription(
+        key="last_bill",
+        translation_key="last_bill",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY_GBP,
+        suggested_display_precision=2,
+        value_fn=lambda account: account.last_bill_amount,
+        attributes_fn=lambda account: {
+            "period_start": _iso(account.last_bill_period_start),
+            "period_end": _iso(account.last_bill_period_end),
+        },
+    ),
+    NWLAccountSensorDescription(
+        key="next_bill_date",
+        translation_key="next_bill_date",
+        device_class=SensorDeviceClass.DATE,
+        value_fn=lambda account: account.next_bill_date,
+    ),
+    NWLAccountSensorDescription(
+        key="meter_status",
+        translation_key="meter_status",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(METER_STATUSES),
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda account: account.meter_status,
+        attributes_fn=lambda account: {
+            "status_code": account.meter_status_raw,
+            "status_date": _iso(account.meter_status_date),
+            "installed_date": _iso(account.meter_installed_date),
+            "location": account.meter_location,
+        },
+    ),
+    NWLAccountSensorDescription(
+        key="billing_basis",
+        translation_key="billing_basis",
+        device_class=SensorDeviceClass.ENUM,
+        options=["metered", "unmetered"],
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda account: (
+            None
+            if account.metered is None
+            else "metered"
+            if account.metered
+            else "unmetered"
+        ),
+        attributes_fn=lambda account: {"rateable_value": account.rateable_value},
+    ),
+    NWLAccountSensorDescription(
+        key="occupiers",
+        translation_key="occupiers",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda account: account.occupiers,
+    ),
+)
+
+
 # Entities only read coordinator data, so updates need no limit.
 PARALLEL_UPDATES = 0
 
@@ -97,6 +194,10 @@ async def async_setup_entry(
         [
             *(NorthumbrianWaterSensor(coordinator, desc) for desc in SENSORS),
             NorthumbrianWaterImportSensor(coordinator),
+            *(
+                NorthumbrianWaterAccountSensor(coordinator, desc)
+                for desc in ACCOUNT_SENSORS
+            ),
         ]
     )
 
@@ -176,3 +277,41 @@ class NorthumbrianWaterImportSensor(NorthumbrianWaterEntity, SensorEntity):
             "estimated_finish": progress.estimated_finish,
             "next_attempt": progress.next_attempt,
         }
+
+
+class NorthumbrianWaterAccountSensor(NorthumbrianWaterEntity, SensorEntity):
+    """A sensor reporting a billing or meter fact from the portal account."""
+
+    entity_description: NWLAccountSensorDescription
+
+    def __init__(
+        self,
+        coordinator: NorthumbrianWaterCoordinator,
+        description: NWLAccountSensorDescription,
+    ) -> None:
+        super().__init__(coordinator, description.key)
+        self.entity_description = description
+
+    @property
+    def _account(self) -> AccountInfo | None:
+        data = self.coordinator.data
+        return data.account if data else None
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the account details cannot be read."""
+        return super().available and self._account is not None
+
+    @property
+    def native_value(self) -> float | int | str | date | None:
+        """Return the value from the account details."""
+        account = self._account
+        return self.entity_description.value_fn(account) if account else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return the details that qualify the value."""
+        account = self._account
+        if account is None or self.entity_description.attributes_fn is None:
+            return None
+        return self.entity_description.attributes_fn(account)

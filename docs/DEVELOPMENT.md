@@ -11,6 +11,7 @@ This is the technical companion to the user-facing [README](../README.md). It co
 | `custom_components/northumbrian_water/sensor.py` | The summary and diagnostic sensors, and the history import status. |
 | `custom_components/northumbrian_water/binary_sensor.py` | Leak and high usage alerts. |
 | `custom_components/northumbrian_water/entity.py` | Base entity: unique id and device info. |
+| `custom_components/northumbrian_water/sensor.py` | Usage summary, account (billing and meter) and diagnostic sensors. |
 | `custom_components/northumbrian_water/config_flow.py` | Setup, meter picker, reauth, and the options flow (lookback days). |
 | `custom_components/northumbrian_water/diagnostics.py` | Diagnostics download, with credentials and identifiers redacted. |
 | `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), first-import retry (15 minutes). |
@@ -32,6 +33,8 @@ config entry ──► NorthumbrianWaterClient (api.py)       one aiohttp sessio
                 ├─ async_add_external_statistics  → northumbrian_water:water_<serial>       (L)
                 ├─ async_add_external_statistics  → northumbrian_water:water_cost_<serial>  (GBP)
                 ├─ alert status (failure → alerts None, refresh still succeeds)
+                ├─ GetAccountDetails → AccountInfo (billing, meter status); failure only
+                │    makes the account sensors unavailable
                 └─ ImportResult ──► sensors, binary sensors
 ```
 
@@ -87,8 +90,30 @@ A day with no data is simply absent. A failed request aborts the **whole** refre
 | `high_usage` | `problem` | `usageAlertState` contains `1` |
 
 Fetched after the hourly window on every refresh, so it rides on the token the readings just used. A failed alert call does not fail the refresh: `ImportResult.alerts` is `None`, both entities go unavailable, and it is logged at info once when it starts failing and once when it recovers. Any body other than a code list with a null `Status` is treated as a failure, never as "no alerts", and an in-band `Status.Code` of `Unauthorized` rotates the token like the hourly calls. A hard 401 on the alert call rebuilds the session like any usage call, so a portal that persistently refuses alerts would cost one extra login per refresh. Both expose `alert_codes`, so a code the integration does not know yet is still visible.
+Account sensors come from `GetAccountDetails`, called once per refresh after the statistics are written. If that call fails, they show unavailable and the import still counts as a success.
+
+| Key | Source (`accountDetailField`) | Notes |
+| --- | --- | --- |
+| `account_balance` | `Payment.AccountBalance`, **sign flipped** | Positive = in credit, as the website shows it. The portal's own sign is the reverse. |
+| `next_payment` | `Payment.NextInstalmentAmount` | GBP. |
+| `next_payment_date` | `Payment.NextInstalmentDate` | Date. |
+| `last_bill` | `Account.LastBillAmount` | GBP. Attributes `period_start`, `period_end`. |
+| `next_bill_date` | `Account.NextBillDueDate` | Date. |
+| `meter_status` | `Meters[serial].smartStatus` | Diagnostic enum: `COMM` → `commissioned`, `PEND` → `pending`, blank → `none`. Unknown code → unknown state, raw code in `status_code`. Attributes: status date, installed date, location. |
+| `billing_basis` | `Premise.Measured` | Diagnostic enum `metered` / `unmetered`. Attribute `rateable_value`. |
+| `occupiers` | `Account.NumberOfOccupiers` | Diagnostic. |
+
+The monetary sensors have no `state_class`: they are statements about the account, not measurements.
 
 Unique ids are `<serial>_<key>`, and the device identifier is `(northumbrian_water, <serial>)`.
+
+### Repair issues
+
+| Issue id | Raised when | Cleared when |
+| --- | --- | --- |
+| `meter_not_commissioned_<serial slug>` | `meter_status` is `pending` or `none`: the portal publishes no usage | `meter_status` is `commissioned`, or the entry is removed |
+
+Not fixable from HA; an unknown status code leaves the issue as it was.
 
 ### Error model
 
@@ -171,6 +196,13 @@ Field names are inconsistent between endpoints. Most objects appear both as `Met
 | no meter in `Meters`/`metersField` with a `BadgeNumber` | Unmetered, no meter (issue #5) | `no_smart_meter` |
 
 Numbers and flags are also accepted as strings. A missing field counts as "not rejected", because no non-smart account's detail has been captured yet. Accounts with a smart meter that is still pending (`metersField[0].smartStatusField == "PEND"`) or unmetered billing (`premiseField.measuredField == false`) are accepted: the first starts publishing once commissioned, and the second gets real usage with a notional metered cost. `accountTypeField == 2` (summonsed) still shows usage.
+### Account detail fields
+
+Captured 2026-12-09. `accountDetailField` carries each section twice, as `Account` / `accountField`, `Meters` / `metersField`, `Payment` / `paymentField`, `Person` / `personField` and `Premise` / `premiseField`, with matching field names (`AccountBalance` / `accountBalanceField`). Dates are naive `YYYY-MM-DDT00:00:00` (`smartStatusDate` has no time). Amounts are JSON numbers. Per the site's JavaScript, `statusField.codeField` is `"0"` on success and any other code means no account detail.
+
+- `Payment.AccountBalance` is negative when the account is in **credit**. The website shows the same figure unsigned, next to "Why is my account in credit?".
+- `Meters[].LastRead` is the last *billing* read, not the live register. It can be months old.
+- `GetBillsPayments` (transaction history, newest first) and `GetPaymentPlan` (instalment schedule) exist, but the account detail already carries the latest of each.
 
 ### Other granularities
 
@@ -224,6 +256,7 @@ These use response shapes captured from the live site, and cover:
 - the account start date from `GetAccountDetails`
 - account classification (closed, landlord, no smart meter, no meter listed), leniency for missing or string-typed fields, and the reason shown when nothing can be imported
 - the refresh window after downtime (local-day gap, 90 day cap) and the baseline chosen from the newest stored statistic
+- account detail: balance sign, dates, meter status codes, billing basis, both field casings, failed status codes
 
 The script exits non-zero if any check fails. Add a case here whenever parsing changes.
 

@@ -9,11 +9,11 @@
       }
     },
     "sensor": {
-      "hours_in_last_import": {
-        "default": "mdi:database-import-outline"
+      "account_balance": {
+        "default": "mdi:scale-balance"
       },
-      "last_full_day_cost": {
-        "default": "mdi:cash"
+      "billing_basis": {
+        "default": "mdi:file-document-outline"
       },
       "history_import": {
         "default": "mdi:database-sync",
@@ -22,6 +22,35 @@
           "retrying": "mdi:database-clock",
           "failed": "mdi:database-alert"
         }
+      },
+      "hours_in_last_import": {
+        "default": "mdi:database-import-outline"
+      },
+      "last_bill": {
+        "default": "mdi:receipt-text-outline"
+      },
+      "last_full_day_cost": {
+        "default": "mdi:cash"
+      },
+      "meter_status": {
+        "default": "mdi:meter-electric-outline",
+        "state": {
+          "commissioned": "mdi:check-network-outline",
+          "pending": "mdi:timer-sand",
+          "none": "mdi:help-network-outline"
+        }
+      },
+      "next_bill_date": {
+        "default": "mdi:calendar-month-outline"
+      },
+      "next_payment": {
+        "default": "mdi:cash-clock"
+      },
+      "next_payment_date": {
+        "default": "mdi:calendar-clock"
+      },
+      "occupiers": {
+        "default": "mdi:account-group-outline"
       }
     }
   }

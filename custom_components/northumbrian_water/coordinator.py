@@ -26,10 +26,15 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    METER_STATUS_COMMISSIONED,
+    METER_STATUS_NONE,
+    METER_STATUS_PENDING,
     SITE_TZ,
+    AccountInfo,
     AlertStatus,
     HourlyReading,
     MeterInfo,
@@ -50,6 +55,10 @@ from .const import (
 from .statistics_plan import LastStatistic, baseline_from_last, refresh_window_days
 
 _LOGGER = logging.getLogger(__name__)
+
+# Repair issue kinds; each issue id is "<kind>_<meter slug>".
+ISSUE_METER_NOT_COMMISSIONED = "meter_not_commissioned"
+ISSUE_KINDS = (ISSUE_METER_NOT_COMMISSIONED,)
 
 # Home Assistant 2025.2 replaced the has_mean flag with a mean_type enum. Both
 # spellings are accepted here so the integration works either side of that.
@@ -85,6 +94,9 @@ class ImportResult:
     # None when the alert call failed, so the alert entities show unavailable
     # rather than a reassuring "off".
     alerts: AlertStatus | None = None
+    # None when the account call failed, so the account entities show
+    # unavailable rather than stale or empty figures.
+    account: AccountInfo | None = None
 
 
 IMPORT_IMPORTING = "importing"
@@ -135,6 +147,11 @@ def cost_statistic_id_for(meter_serial: str) -> str:
     return f"{DOMAIN}:water_cost_{_slug(meter_serial)}"
 
 
+def issue_id_for(kind: str, meter_serial: str) -> str:
+    """Return the repair issue id of ``kind`` for one meter."""
+    return f"{kind}_{_slug(meter_serial)}"
+
+
 class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
     """Fetches recent hourly readings and writes them into statistics."""
 
@@ -164,6 +181,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # The stored row a gap-filling refresh last reached back to. If the
         # portal had nothing newer, the next refresh would only repeat it.
         self._backfilled_from: datetime | None = None
+        self._account_failing = False
 
     async def _async_update_data(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
@@ -246,7 +264,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 self.meter.meter_serial,
             )
             result = self.data or ImportResult(statistic_id=self.statistic_id)
-            return replace(result, alerts=alerts)
+            return replace(
+                result, alerts=alerts, account=await self._async_fetch_account()
+            )
 
         baseline = await self._async_baseline_sum(
             readings[0].start, self.statistic_id, last
@@ -256,9 +276,64 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         )
         await self._async_write_statistics(readings, baseline)
         await self._async_write_cost_statistics(readings, cost_baseline)
+        # After the writes, so a failure here cannot cost the import, and on
+        # the session the readings just warmed.
+        account = await self._async_fetch_account()
         return replace(
-            self._summarise(readings, baseline, cost_baseline), alerts=alerts
+            self._summarise(readings, baseline, cost_baseline),
+            alerts=alerts,
+            account=account,
         )
+
+    async def _async_fetch_account(self) -> AccountInfo | None:
+        """Fetch billing and meter facts, or None if the portal fails.
+
+        A portal failure here must not fail the refresh: the statistics import
+        is done and is what the Energy dashboard depends on. Logged
+        once when it starts failing and once when it recovers.
+        """
+        try:
+            account = await self.client.async_get_account_info(self.meter)
+        except NWLError as err:
+            # Info, once, per Home Assistant's log-when-unavailable rule: the
+            # entities already show the outage.
+            log = _LOGGER.debug if self._account_failing else _LOGGER.info
+            log(
+                "Could not read account details for meter %s: %s",
+                self.meter.meter_serial,
+                err,
+            )
+            self._account_failing = True
+            return None
+        if self._account_failing:
+            _LOGGER.info(
+                "Account details are readable again for meter %s",
+                self.meter.meter_serial,
+            )
+        self._account_failing = False
+        self._update_meter_issue(account)
+        return account
+
+    def _update_meter_issue(self, account: AccountInfo) -> None:
+        """Raise a repair while the portal says the meter is not commissioned.
+
+        The portal publishes no usage for such a meter, so the integration
+        imports nothing until it is. Left alone for a status code this client
+        does not know.
+        """
+        issue_id = issue_id_for(ISSUE_METER_NOT_COMMISSIONED, self.meter.meter_serial)
+        if account.meter_status in (METER_STATUS_PENDING, METER_STATUS_NONE):
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_METER_NOT_COMMISSIONED,
+                translation_placeholders={"serial": self.meter.meter_serial},
+            )
+        elif account.meter_status == METER_STATUS_COMMISSIONED:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def _async_fetch_alerts(self) -> AlertStatus | None:
         """Fetch leak and high-usage alerts, or None if the portal fails.

@@ -53,4 +53,14 @@ async def async_get_config_entry_diagnostics(
         "alert_codes": (
             list(data.alerts.codes) if data and data.alerts is not None else None
         ),
+        # Classification only: no amounts, dates or location.
+        "account": (
+            {
+                "meter_status": data.account.meter_status,
+                "meter_status_code": data.account.meter_status_raw,
+                "metered": data.account.metered,
+            }
+            if data and data.account
+            else None
+        ),
     }
