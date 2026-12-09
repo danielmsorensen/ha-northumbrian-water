@@ -87,7 +87,7 @@ Pick the *statistics* above, not one of this integration's sensors. The consumpt
 
 ## What it creates
 
-The config entry is titled `Account Number <account number>` (with the meter serial appended if the login covers more than one meter), so the Integrations page identifies which account is being billed. One device per meter, named `NWL Water Meter (<serial>)`, carrying:
+The config entry is titled `NWL meter <last 4 characters of the serial>`, so screenshots of the Integrations page show no account number. Entries created before this keep their old `Account Number …` title; rename them from the entry's menu if you like. One device per meter, named `NWL Water Meter (<serial>)`, carrying:
 
 | Entity | Purpose |
 | --- | --- |

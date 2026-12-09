@@ -47,7 +47,9 @@ async def test_user_single_meter(
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["title"] == f"Account Number {METER.account_id}"
+    # Named after the meter; the account number is not shown.
+    assert result["title"] == "NWL meter 3456"
+    assert METER.account_id not in result["title"]
     # The email is stored trimmed.
     assert result["data"] == ENTRY_DATA
     assert result["result"].unique_id == METER.meter_serial
@@ -74,11 +76,8 @@ async def test_user_multiple_meters(
         result["flow_id"], {CONF_METER_SERIAL: OTHER_METER.meter_serial}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    # The serial disambiguates two meters on the same account.
-    assert (
-        result["title"]
-        == f"Account Number {OTHER_METER.account_id} ({OTHER_METER.meter_serial})"
-    )
+    # The serial's tail tells two meters on the same account apart.
+    assert result["title"] == "NWL meter 9999"
     assert result["result"].unique_id == OTHER_METER.meter_serial
     assert result["data"][CONF_METER_SERIAL] == OTHER_METER.meter_serial
 
@@ -172,6 +171,8 @@ async def test_reauth(
     assert result["reason"] == "reauth_successful"
     assert mock_config_entry.data[CONF_PASSWORD] == "new-password"
     assert mock_config_entry.data[CONF_EMAIL] == ENTRY_DATA[CONF_EMAIL]
+    # An existing entry keeps the title it was created with.
+    assert mock_config_entry.title == f"Account Number {METER.account_id}"
 
 
 @pytest.mark.parametrize(
@@ -253,6 +254,7 @@ async def test_reconfigure(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert mock_config_entry.unique_id == METER.meter_serial
+    assert mock_config_entry.title == f"Account Number {METER.account_id}"
     assert mock_config_entry.data == {
         **ENTRY_DATA,
         CONF_EMAIL: "new@example.com",
