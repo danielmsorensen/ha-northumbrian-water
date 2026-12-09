@@ -7,6 +7,7 @@ module what to make of the answers.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date, datetime, tzinfo
 from typing import NamedTuple
 
@@ -37,6 +38,33 @@ def refresh_window_days(
         return days
     gap = (today - last_start.astimezone(site_tz).date()).days
     return max(days, min(gap, max_days))
+
+
+def unsettled_window_days(
+    today: date,
+    lookback_days: int,
+    revision_days: int,
+    settled: Collection[date],
+    newest_complete: date | None,
+) -> int:
+    """Return how many days before ``today`` a routine refresh must re-fetch.
+
+    A day is settled once a fetch found it complete with no estimated hours;
+    days older than ``revision_days`` that are settled are not fetched again.
+    The window still has to be contiguous up to today, since the sums are
+    recomputed from its first hour, so it starts at the oldest unsettled day
+    in the last ``lookback_days``. It also keeps the newest complete day, which
+    the last-full-day sensors are computed from. Never longer than
+    ``lookback_days``.
+    """
+    days = min(revision_days, lookback_days)
+    for offset in range(lookback_days, days, -1):
+        if date.fromordinal(today.toordinal() - offset) not in settled:
+            days = offset
+            break
+    if newest_complete is not None:
+        days = max(days, min((today - newest_complete).days, lookback_days))
+    return days
 
 
 def baseline_from_last(

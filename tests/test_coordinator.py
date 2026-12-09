@@ -168,8 +168,9 @@ async def test_reimport_with_backfill(
 
     await _refresh(hass, mock_config_entry)
 
-    # Routine refreshes only reach back the lookback window, plus today.
-    assert mock_client.async_get_hourly.await_count == (lookback or 10) + 1
+    # Every day before the last three was complete with actual reads, so a
+    # routine refresh fetches only those three, plus today.
+    assert mock_client.async_get_hourly.await_count == 4
 
     readings = _all_readings(portal)
     rows = await _rows(hass, STAT_ID)
@@ -182,13 +183,65 @@ async def test_reimport_with_backfill(
     assert corrected_row["state"] == 50.0
 
     # Rows before the re-imported window are untouched.
-    window_start = datetime.combine(
-        _day(lookback or 10), time(), tzinfo=SITE_TZ
-    ).timestamp()
+    window_start = datetime.combine(_day(3), time(), tzinfo=SITE_TZ).timestamp()
     for row in rows:
         if row["start"] < window_start:
             assert row["sum"] == before[row["start"]]
 
+    _assert_continuous(await _rows(hass, COST_ID), tolerance=0.01)
+
+
+def _fetched_days(client: MagicMock) -> list[date]:
+    return [call.args[1] for call in client.async_get_hourly.await_args_list]
+
+
+async def test_refresh_fetches_unsettled_days(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    portal: FakePortal,
+) -> None:
+    """Estimated and partial days are fetched again until they settle."""
+    # Day 7 has an estimated hour and day 5 is missing one.
+    estimated = portal.days[_day(7)]
+    estimated[10] = HourlyReading(
+        start=estimated[10].start, litres=4.0, cost=0.01, estimated=True
+    )
+    del portal.days[_day(5)][20]
+    await _setup(hass, mock_config_entry, freezer)
+    # A restart knows nothing yet, so the first refresh fetches everything.
+    assert len(_fetched_days(mock_client)) == 31
+
+    # The oldest unsettled day in the lookback starts the window.
+    mock_client.async_get_hourly.reset_mock()
+    await _refresh(hass, mock_config_entry)
+    assert _fetched_days(mock_client) == [_day(offset) for offset in range(7, -1, -1)]
+
+    # The portal replaces the estimate with an actual read: day 5 is next.
+    actual = make_day(_day(7))
+    portal.days[_day(7)] = actual
+    mock_client.async_get_hourly.reset_mock()
+    await _refresh(hass, mock_config_entry)
+    assert _fetched_days(mock_client)[0] == _day(7)
+    mock_client.async_get_hourly.reset_mock()
+    await _refresh(hass, mock_config_entry)
+    assert _fetched_days(mock_client)[0] == _day(5)
+
+    # Day 5's missing hour arrives: only the revision days remain.
+    portal.days[_day(5)] = make_day(_day(5))
+    mock_client.async_get_hourly.reset_mock()
+    await _refresh(hass, mock_config_entry)
+    mock_client.async_get_hourly.reset_mock()
+    await _refresh(hass, mock_config_entry)
+    assert _fetched_days(mock_client) == [_day(offset) for offset in range(3, -1, -1)]
+
+    readings = _all_readings(portal)
+    rows = await _rows(hass, STAT_ID)
+    assert len(rows) == len(readings)
+    assert [row["state"] for row in rows] == pytest.approx([r.litres for r in readings])
+    _assert_continuous(rows, tolerance=1e-6)
+    assert rows[-1]["sum"] == pytest.approx(sum(r.litres for r in readings))
     _assert_continuous(await _rows(hass, COST_ID), tolerance=0.01)
 
 
@@ -205,7 +258,7 @@ async def test_failed_refresh_keeps_statistics(
     assert before
 
     async def flaky(meter: Any, day: date) -> list[HourlyReading]:
-        if day == _day(5):
+        if day == _day(2):
             raise NWLApiError("timed out")
         return await portal.get_hourly(meter, day)
 

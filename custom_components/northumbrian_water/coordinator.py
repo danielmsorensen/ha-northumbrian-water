@@ -61,9 +61,15 @@ from .const import (
     INCIDENT_UPDATE_INTERVAL_MINUTES,
     INITIAL_RETRY_MINUTES,
     MAX_BACKFILL_DAYS,
+    REVISION_DAYS,
     UPDATE_INTERVAL_HOURS,
 )
-from .statistics_plan import LastStatistic, baseline_from_last, refresh_window_days
+from .statistics_plan import (
+    LastStatistic,
+    baseline_from_last,
+    refresh_window_days,
+    unsettled_window_days,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -241,6 +247,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._meter_reading_failing = False
         self._last_full_day: date | None = None
         self._period_failures: set[str] = set()
+        # Days in the lookback window that the last fetch of each found
+        # complete, and the subset with no estimated hours. Routine refreshes
+        # skip settled days; empty after a restart, so the first refresh
+        # fetches its whole window.
+        self._complete_days: set[date] = set()
+        self._settled_days: set[date] = set()
         # The property's grid reference from the last account read, for the
         # incident lookup. Kept when a later account read fails.
         self.location: PremiseLocation | None = None
@@ -283,16 +295,30 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         window_days = refresh_window_days(
             today, window_days, oldest, MAX_BACKFILL_DAYS, SITE_TZ
         )
-        if window_days > usual_days:
+        backfill = window_days > usual_days
+        if backfill:
             _LOGGER.info(
                 "Importing %s days for meter %s to fill the gap since the last "
                 "stored reading",
                 window_days,
                 self.meter.meter_serial,
             )
+        elif not initial:
+            # Days already seen complete with actual reads, and past the
+            # portal's revisions, are not fetched again.
+            newest_complete = max(self._complete_days, default=None)
+            window_days = unsettled_window_days(
+                today,
+                self.lookback_days,
+                REVISION_DAYS,
+                self._settled_days,
+                newest_complete,
+            )
 
         try:
-            readings = await self._async_fetch_window(today, window_days)
+            readings, complete, settled = await self._async_fetch_window(
+                today, window_days
+            )
         except NWLSessionError as err:
             # Caught before NWLAuthError, which it subclasses. The client
             # rebuilds a dropped session in-band, so reaching here means the
@@ -318,7 +344,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             raise UpdateFailed(str(err)) from err
 
         self._did_initial_import = True
-        if window_days > usual_days:
+        if backfill:
             self._backfilled_from = oldest
         self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
         if initial:
@@ -339,6 +365,7 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 window_days,
                 self.meter.meter_serial,
             )
+            self._record_day_status(today, window_days, complete, settled)
             result = self.data or ImportResult(statistic_id=self.statistic_id)
             self._update_stale_issue(result.latest_reading_start)
             return replace(
@@ -360,6 +387,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
                 readings[0].start, self.cost_statistic_id, cost_last
             )
             await self._async_write_cost_statistics(readings, cost_baseline)
+        # Only once written: a settled day is never fetched again, so it must
+        # be stored as fetched.
+        self._record_day_status(today, window_days, complete, settled)
         self._update_stale_issue(readings[-1].start)
         # After the writes, so a failure here cannot cost the import, and on
         # the session the readings just warmed.
@@ -646,8 +676,11 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
 
     async def _async_fetch_window(
         self, today: date, window_days: int
-    ) -> list[HourlyReading]:
+    ) -> tuple[list[HourlyReading], set[date], set[date]]:
         """Fetch hourly readings for ``window_days`` before ``today``, and today.
+
+        Returns the readings, the days that came back complete, and the
+        complete days with no estimated hours.
 
         A day the portal reports as empty is simply absent from the result. That
         is normal for the most recent day or two and is stable between runs, so
@@ -665,10 +698,16 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self.async_update_listeners()
 
         readings: list[HourlyReading] = []
+        complete: set[date] = set()
+        settled: set[date] = set()
         for offset in range(window_days, -1, -1):
             day: date = today - timedelta(days=offset)
             day_readings = await self.client.async_get_hourly(self.meter, day)
             readings.extend(day_readings)
+            if len(day_readings) >= full_day_hours(day):
+                complete.add(day)
+                if not any(reading.estimated for reading in day_readings):
+                    settled.add(day)
 
             # One portal call per day, so the time per day so far is a fair
             # guide to the time left.
@@ -684,7 +723,21 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
 
         progress.status = IMPORT_COMPLETE
         readings.sort(key=lambda item: item.start)
-        return readings
+        return readings, complete, settled
+
+    def _record_day_status(
+        self, today: date, window_days: int, complete: set[date], settled: set[date]
+    ) -> None:
+        """Replace the fetched days' status; forget days past the lookback."""
+        oldest_fetched = today - timedelta(days=window_days)
+        oldest_kept = today - timedelta(days=self.lookback_days)
+
+        def merge(known: set[date], fetched: set[date]) -> set[date]:
+            kept = {day for day in known if oldest_kept <= day < oldest_fetched}
+            return kept | {day for day in fetched if day >= oldest_kept}
+
+        self._complete_days = merge(self._complete_days, complete)
+        self._settled_days = merge(self._settled_days, settled)
 
     async def _async_last_statistic(self, statistic_id: str) -> LastStatistic | None:
         """Return the newest stored row, however old."""
