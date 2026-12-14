@@ -41,6 +41,9 @@ async def async_get_config_entry_diagnostics(
         "options": dict(entry.options),
         "last_update_success": coordinator.last_update_success,
         "lookback_days": coordinator.lookback_days,
+        "locked_until": (
+            coordinator.locked_until.isoformat() if coordinator.locked_until else None
+        ),
         "last_import": {
             "hours_imported": data.hours_imported if data else None,
             "days_with_data": data.days_with_data if data else None,

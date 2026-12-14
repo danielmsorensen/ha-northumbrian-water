@@ -49,6 +49,10 @@ UPDATE_INTERVAL_HOURS = 6
 # costs minutes, backing off so a long outage does not hammer the portal.
 RETRY_DELAYS_MINUTES = (15, 30, 60, 120, 240)
 
+# After a portal lock on the account with no stated end, wait at least this
+# long before logging in again.
+LOCKOUT_RETRY_HOURS = 1
+
 # Data entities keep their last values this long after the last successful
 # refresh, so a failed one does not blank dashboards of day-old data anyway.
 DATA_GRACE_HOURS = 24

@@ -104,7 +104,7 @@ import json
 import logging
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -131,6 +131,16 @@ EP_METER_READS = "/api/Customer/GetMDMMeterReads"
 EP_MONTHLY_USAGE = "/api/Customer/GetMonthlyWaterUsage"
 EP_YEARLY_USAGE = "/api/Customer/GetYearlyWaterUsage"
 EP_EVENTS = "/api/ActivityManagement/GetEvents"
+
+# LoginRadius's codes for a refused login (RestException.ErrorCode).
+# Wrong password (966) or no such account (938).
+LOGIN_BAD_CREDENTIALS = frozenset({966, 938})
+# Locked for a while after too many failures; Data.LoginLockedTimeout says
+# until when.
+LOGIN_LOCKED = 1198
+# Locked until a CAPTCHA (1132) or security answer (1148) is given, or blocked
+# (991): only a sign-in on the website clears these.
+LOGIN_LOCKED_WEBSITE = frozenset({1132, 1148, 991})
 
 # Any public page carries the anti-forgery token GetEvents needs; this is the
 # one whose own script calls the incident endpoints.
@@ -246,6 +256,27 @@ class NWLSessionError(NWLAuthError):
     replayed. Kept as a subclass so callers that only care that authentication
     failed still catch it, but callers that can retry -- the coordinator, and
     the recovery path in ``_async_usage_call`` -- can single it out first.
+    """
+
+
+class NWLAccountLockedError(NWLError):
+    """The portal has locked the account after repeated failed logins.
+
+    Not an ``NWLAuthError``: the password may well be right, and asking for it
+    again, or logging in before ``locked_until``, only prolongs the lock.
+    ``locked_until`` is None when the portal did not say.
+    """
+
+    def __init__(self, message: str, locked_until: datetime | None = None) -> None:
+        super().__init__(message)
+        self.locked_until = locked_until
+
+
+class NWLAccountLockedWebsiteError(NWLAccountLockedError):
+    """The account is locked until someone signs in on the NWL website.
+
+    The lock types that want a CAPTCHA, a security answer or an administrator,
+    none of which a plain HTTP client can supply.
     """
 
 
@@ -697,6 +728,65 @@ def _instant(value: Any) -> datetime | None:
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=SITE_TZ)
 
 
+@dataclass(frozen=True, slots=True)
+class LoginRefusal:
+    """Why the portal refused a login, as LoginRadius reports it."""
+
+    code: int | None
+    description: str | None
+    # When a temporary lock (code 1198) ends.
+    locked_until: datetime | None
+
+    def error(self) -> NWLError:
+        """Return the error this refusal stands for."""
+        detail = f"code {self.code}" if self.code is not None else "no code"
+        if self.description:
+            detail = f"{detail}: {self.description}"
+        if self.code == LOGIN_LOCKED:
+            until = (
+                f"until {self.locked_until.isoformat()}"
+                if self.locked_until
+                else "for a while"
+            )
+            return NWLAccountLockedError(
+                f"The portal has locked the account {until} after too many failed "
+                f"logins ({detail})",
+                self.locked_until,
+            )
+        if self.code in LOGIN_LOCKED_WEBSITE:
+            return NWLAccountLockedWebsiteError(
+                "The portal has locked the account; sign in once on the NWL "
+                f"website to unlock it ({detail})"
+            )
+        if self.code is None or self.code in LOGIN_BAD_CREDENTIALS:
+            return NWLAuthError(
+                f"Login was refused. Check the email address and password ({detail})"
+            )
+        return NWLAuthError(f"Login was refused ({detail})")
+
+
+def parse_login_refusal(payload: Any) -> LoginRefusal | None:
+    """Return the refusal in a login reply, or None if it is not one.
+
+    A refusal is an object with no ``Response``; LoginRadius's error sits in
+    ``RestException``, its code sent as a number or a numeric string. A bare
+    LoginRadius error, with ``ErrorCode`` at the top, is read too.
+    """
+    if not isinstance(payload, dict) or isinstance(payload.get("Response"), dict):
+        return None
+    error = payload.get("RestException")
+    if not isinstance(error, dict):
+        error = payload if "ErrorCode" in payload else {}
+    data = error.get("Data")
+    timeout = data.get("LoginLockedTimeout") if isinstance(data, dict) else None
+    locked_until = _instant(timeout) if timeout else None
+    return LoginRefusal(
+        code=_whole(error.get("ErrorCode")),
+        description=_text(error.get("Description")),
+        locked_until=locked_until.astimezone(UTC) if locked_until else None,
+    )
+
+
 def parse_supply_incidents(payload: Any, now: datetime) -> list[SupplyIncident]:
     """Return the incidents in a ``GetEvents`` response that are in progress.
 
@@ -876,6 +966,14 @@ def _loads(text: str) -> Any:
         except ValueError:
             return value
     return value
+
+
+def _loads_or_none(text: str) -> Any:
+    """Parse a response body, or return None if it is not JSON."""
+    try:
+        return _loads(text)
+    except NWLApiError:
+        return None
 
 
 def _is_unauthorized(payload: Any) -> bool:
@@ -1121,6 +1219,10 @@ class NorthumbrianWaterClient:
                     # Only the login endpoint can reject a 401 on the strength
                     # of the credentials. Anywhere else it means the session
                     # behind the cookie has gone, which no new password fixes.
+                    if path == EP_LOGIN:
+                        # The refusal usually comes wrapped in a 200, but may
+                        # carry LoginRadius's own status instead.
+                        self._raise_if_refused(_loads_or_none(text))
                     error = NWLAuthError if path == EP_LOGIN else NWLSessionError
                     raise error(f"{path} rejected the session (HTTP {response.status})")
                 if response.status >= 400:
@@ -1184,13 +1286,8 @@ class NorthumbrianWaterClient:
             # password over what is a portal fault.
             raise NWLApiError("Login returned an unexpected body")
 
-        response = payload.get("Response")
-        if not isinstance(response, dict):
-            raise NWLAuthError(
-                "Login was refused. Check the email address and password, and "
-                "note that the portal locks accounts and starts requiring a "
-                "CAPTCHA after repeated failures."
-            )
+        self._raise_if_refused(payload)
+        response = payload["Response"]
 
         profile = response.get("Profile") or {}
         if isinstance(profile, dict):
@@ -1260,6 +1357,23 @@ class NorthumbrianWaterClient:
         # an expiry would go straight back to returning 401.
         if self._bound_meter:
             await self._prepare_account_locked(self._bound_meter)
+
+    def _raise_if_refused(self, payload: Any) -> None:
+        """Raise the error for a refused login reply, if it is one.
+
+        The portal's description could in principle quote what was typed, and
+        error text reaches logs and the UI, so the credentials are blanked.
+        """
+        refusal = parse_login_refusal(payload)
+        if refusal is None:
+            return
+        description = refusal.description
+        for secret in (self._email, self._password):
+            if description and secret:
+                description = re.sub(
+                    re.escape(secret), "***", description, flags=re.IGNORECASE
+                )
+        raise replace(refusal, description=description).error()
 
     def _set_site_cookies(self, **values: str) -> None:
         """Set cookies the site's own JavaScript would write.

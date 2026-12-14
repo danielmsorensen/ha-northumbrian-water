@@ -53,11 +53,11 @@ The incident coordinator needs the location: setup polls it at once when a saved
 
 `async_setup_entry` builds a dedicated client session with its own `aiohttp.CookieJar`, so the portal's cookies never mix with the rest of Home Assistant. It then calls `async_bind_account` before the first refresh, because the usage endpoints only work after the account walk (see [API traps](#api-traps)).
 
-That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. On a first install entities are unknown (alerts unavailable) until it lands; after a restart or reload they show the saved state meanwhile. Because setup no longer covers it, a failed first import retries on the backoff schedule (see [Error model](#error-model)) like any failed refresh, and an auth failure starts reauth through the coordinator's `config_entry`.
+That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The coordinator does it (`coordinator.async_bind_account`): while a saved lock is running it skips the login, and a lockout from the login does not fail setup. Either way setup completes with the saved state, the repair is raised, and the first refresh binds the account once the lock ends (see [Login lockouts](#login-lockouts)). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. On a first install entities are unknown (alerts unavailable) until it lands; after a restart or reload they show the saved state meanwhile. Because setup no longer covers it, a failed first import retries on the backoff schedule (see [Error model](#error-model)) like any failed refresh, and an auth failure starts reauth through the coordinator's `config_entry`.
 
 ### Saved state
 
-One versioned HA `Store` per entry (`.storage/northumbrian_water.<entry_id>`, private) holds `coordinator.SavedState`: the last `ImportResult`, complete and settled days, location, last announced full day, backfilled-from row and last success time. Written after each successful refresh; loaded at setup before the login and the platforms.
+One versioned HA `Store` per entry (`.storage/northumbrian_water.<entry_id>`, private) holds `coordinator.SavedState`: the last `ImportResult`, complete and settled days, location, last announced full day, backfilled-from row, last success time, and while the portal has the account locked the time before which no login is made (`locked_until`) and whether only the website clears the lock (`lock_website`). Written after each successful refresh and each lockout; loaded at setup before the login and the platforms.
 
 - The result is restored only within the 24 h data grace; the grace runs from the saved success time.
 - `EVENT_NEW_DATA` compares against the saved last full day, so a restart does not repeat a day but announces one published while HA was down.
@@ -159,6 +159,7 @@ Ids are `<kind>_<serial slug>`. None is fixable from HA; each clears itself when
 | `stale_readings` | A successful refresh finds the newest imported hourly reading more than 7 days old. Not raised while nothing has been imported since start-up (new or uncommissioned meter) | A refresh imports a reading from the last 7 days |
 | `currency_mismatch` | A successful refresh finds the instance currency is not GBP | A successful refresh finds it is GBP |
 | `account_closed` | `Account.AccountType` is 3 (closed; the site's "SmartClosed"). Severity error: remove the entry. A missing account type leaves it as it was | The account type is anything else |
+| `account_locked` | A login is refused with a lockout (`NWLAccountLockedError`), at setup or in a refresh, or a saved lock is still running. Text says until when; the `account_locked_website` text (same id) says to sign in on the website | The next successful refresh (it logged in) |
 
 A failed refresh never raises `stale_readings`: a portal outage shows as unavailable entities instead, once the 24 hour grace runs out.
 
@@ -167,7 +168,9 @@ A failed refresh never raises `stale_readings`: a portal outage shows as unavail
 | Exception (api.py) | Meaning | Setup maps to | Refresh maps to | Config flow shows |
 | --- | --- | --- | --- | --- |
 | `NWLSessionError` (subclass of `NWLAuthError`) | Portal dropped server-side session state | `ConfigEntryNotReady` | `UpdateFailed` | `cannot_connect` |
-| `NWLAuthError` | Credentials refused | `ConfigEntryAuthFailed` → reauth | `ConfigEntryAuthFailed` → reauth | `invalid_auth` |
+| `NWLAuthError` | Credentials refused (966, 938, unknown or missing code) | `ConfigEntryAuthFailed` → reauth | `ConfigEntryAuthFailed` → reauth | `invalid_auth` |
+| `NWLAccountLockedError` (not an `NWLAuthError`) | Portal locked the account for a while (1198); `.locked_until` when it said | Setup completes, repair, no login before the lock ends | `UpdateFailed`, repair, next attempt after the lock | `account_locked` (`{until}` HH:MM), or `account_locked_unknown` without an end |
+| `NWLAccountLockedWebsiteError` (subclass of `NWLAccountLockedError`) | Locked until signed in on the website (1132 CAPTCHA, 1148 security answer, 991 blocked) | as above, 1 h wait | as above, 1 h wait | `account_locked_website` |
 | `NWLNoAccountsError` (subclass of `NWLApiError`) | Login has no accounts | – (discovery only) | – | `no_accounts` |
 | `NWLAccountNotSupportedError` (subclass of `NWLApiError`) | No account has an importable smart meter; `.reason` says why | – (discovery only) | – | `.reason`: `no_smart_meter`, `account_closed`, `landlord_account` or `no_supported_meter` |
 | `NWLApiError` | Anything else unexpected: HTTP ≥ 400, timeouts, bad JSON | `ConfigEntryNotReady` | `UpdateFailed` | `cannot_connect` |
@@ -177,7 +180,13 @@ A failed refresh never raises `stale_readings`: a portal outage shows as unavail
 
 A refresh that fails with `UpdateFailed` retries after 15 minutes, then 30 minutes, 1, 2 and 4 hours, then every 6 hours (`RETRY_DELAYS_MINUTES`); a success resets the schedule. A failed session rebuild is not retried inside the client: the next scheduled attempt logs in afresh. Reauth stops polling as Home Assistant does. Data entities stay available for 24 hours (`DATA_GRACE_HOURS`) after the coordinator's `last_success_time`, failed refreshes or not; a timer re-checks them when that runs out. The leak and high usage alerts follow plain `last_update_success`, so they go unavailable at once. The history import sensor stays available and shows `retrying` with `next_attempt`. HA's coordinator logs the first failure of a run at error and the recovery at info, not every retry.
 
-Exception messages carry only the path and HTTP status, never portal response text, because setup and refresh pass them to the UI and log. The first 300 characters of an error body (200 of a non-JSON one) go to the debug log instead.
+Exception messages carry only the path and HTTP status, never portal response text (except a login refusal's LoginRadius code and description, with the email and password blanked out), because setup and refresh pass them to the UI and log. The first 300 characters of an error body (200 of a non-JSON one) go to the debug log instead.
+
+### Login lockouts
+
+A refused login is classified by `parse_login_refusal` from `RestException.ErrorCode` (int or numeric string), `.Description` and, for 1198, `.Data.LoginLockedTimeout` (ISO; no offset = UK time, as the browser reads it). The refusal is read from an HTTP 200 reply (what the site's JavaScript expects) and from a 401/403 on `/api/Auth/Login` alike. Background and sources: LoginRadius attack protection; the site's reCAPTCHA is client-side only and never sent, so it is not what locks the account.
+
+The coordinator never turns a lockout into reauth. It holds off logging in until the lock ends (`locked_until`), or for an hour or the backoff schedule's next delay, whichever is longer, when there is no stated end or only the website can unlock; the next attempt is one minute after that (`LOCK_END_MARGIN`), as HA may fire a scheduled refresh slightly early. A refresh asked for during the hold fails without a portal call. The hold is saved, so a restart or reload during it makes no login. A lockout hit by a session rebuild in a later call of the refresh (account, alerts, billing...) is not swallowed with that call's other errors: it stops the refresh, as every later call would log in again. Lock times show as local HH:MM, with the date when not today (`lock_end_text`).
 
 ### Config flow
 
@@ -309,7 +318,7 @@ So yearly with `StartDate` = the 1st of this month is this month so far; it equa
 - **`PersonId` sent to step 4** is whatever step 2 returned. The site itself sometimes stores the literal string `"PersonId"`, and the backend resolves the person from the session. That is not a bug.
 - **Daily totals are UTC days while hourly stamps are UK local.** During BST the portal's daily figure for day D equals the hourly rows from 01:00 on D to 01:00 on D+1. The integration uses local days.
 - **Clock-change days.** Spring forward returns 23 rows, and the first is stamped 02:00. Autumn returns **24** rows, not 25: one half of the repeated hour is never published. `full_day_hours()` encodes this, and the coordinator uses it to decide which day is the last complete one. If a duplicate stamp ever appears it is resolved with `fold=1`, and any residual collision is shifted forward or discarded with a warning, because statistics keyed on the same start would overwrite each other.
-- **Failed logins lock the account.** After several failed attempts the portal demands a CAPTCHA. Avoid test loops with bad credentials.
+- **Failed logins lock the account.** After several failed attempts LoginRadius locks it for a while (code 1198, see [Login lockouts](#login-lockouts)). Avoid test loops with bad credentials.
 
 Essex & Suffolk Water appears to run the same platform on a different hostname. Pointing `BASE_URL` at it might work but has not been tested.
 
@@ -353,13 +362,14 @@ These use response shapes captured from the live site, and cover:
 - monthly/yearly buckets from `tools/fixtures/period_usage.json` (null = none, period selection, month-so-far arithmetic)
 - premise location (grid reference, postcode) and that it stays out of `repr`
 - anti-forgery token scraping from page HTML
+- login refusals: int and string codes, lock end with and without offset, missing fields; the error each code raises on HTTP 200, 401 and 403, and no credentials in any message
 - `GetEvents`: the captured empty answer, open/closed/future/incomplete events, naive and offset stamps, failure bodies
 
 The script exits non-zero if any check fails. Add a case here whenever parsing changes.
 
 ### Home Assistant test suite (no credentials, no network)
 
-`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes), failure resilience (retry backoff, 24 hour grace, alerts unavailable at once, reauth stops polling), and saved state (values before any fetch after a reload, unsettled days only, 30 days only with an empty recorder, unusable state ignored, new-data event not repeated, removed with the entry).
+`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes), failure resilience (retry backoff, 24 hour grace, alerts unavailable at once, reauth stops polling), and saved state (values before any fetch after a reload, unsettled days only, 30 days only with an empty recorder, unusable state ignored, new-data event not repeated, removed with the entry), and login lockouts (repair, no reauth, no login before the lock ends, across reloads and at setup, lockout errors on every flow form).
 
 Needs Linux or WSL (HA does not run natively on Windows) and the Python version the pinned core wants (3.13 for 2025.8):
 
@@ -384,7 +394,7 @@ Each tool prompts for the password with `getpass`, so it is never echoed or stor
 | `python tools/compare_daily.py [--days 30] [--start YYYY-MM-DD]` | Compares the portal's daily totals with same-day and one-hour-shifted sums of its hourly rows, and reports the cost rounding shortfall. Use a winter `--start` to test outside BST. |
 | `python tools/inspect_dst.py` | Fetches the 2026-03-29 and 2025-10-26 clock-change days plus control days, to confirm the timestamps are UK local time. |
 
-Use the live tools sparingly. Each run is a real login, and repeated failures trigger the CAPTCHA lock.
+Use the live tools sparingly. Each run is a real login, and repeated failures lock the account.
 
 ### Testing in Home Assistant
 

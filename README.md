@@ -80,6 +80,8 @@ Pick the *statistics* above, not one of this integration's sensors. The consumpt
 
 - **A failed refresh retries soon and backs off.** If the portal fails, the next attempt follows after 15 minutes, then 30 minutes, 1, 2 and 4 hours, then every 6 hours until one succeeds, which restores the 6 hour cycle. Meanwhile the sensors keep their last values for up to 24 hours after the last successful refresh, then show *unavailable*. The leak and high usage alerts show *unavailable* as soon as a refresh fails, so a stale *off* never reassures. The `history_import` sensor shows *Retrying* and the `next_attempt` time.
 
+- **A locked account is left alone until the lock ends.** After too many failed sign-ins the portal locks the account for a while. The integration then does not ask for the password again (it is probably still right) and does not sign in until the lock ends, even across a restart, because every attempt during the lock can extend it. A repair says until when, and the sensors keep their last values meanwhile. If the portal wants you to sign in on its website first (CAPTCHA or security question), the repair says so and the integration tries again hourly, backing off.
+
 - **Clock changes are handled.** The NWL portal reports the *end* of each hour as a naïve UK wall-clock time, so it is resolved to an instant before an hour is subtracted. Doing it the other way round breaks the spring change, where the first row of the day is stamped 02:00 because 00:00-01:00 GMT ends when the clock reads 02:00 BST. In March that gives a 23 hour day. In October the portal returns 24 rows for the 25 hour day, publishing nothing for one half of the repeated hour, so that day has a real one hour gap. Both shapes were taken from the live API and are covered by tests.
 
 - **Costs are rounded to the penny per hour, so the total runs slightly low.** The portal rounds each hourly `MonetaryValue` to two decimals, so an hour using a litre or two reports `0.00` and its fraction of a penny is lost. When I calculated it on my account, the shortfall came to about £2 a year.
@@ -191,7 +193,9 @@ logger:
 
 Then download diagnostics from the integration's overflow menu; identifiers are redacted.
 
-- **"Sign-in was refused"** - check the credentials on the website first. After several failed attempts the portal requires a CAPTCHA that this integration cannot answer; wait, then sign in on the website to clear it. If your password changes, Home Assistant prompts you to sign in again.
+- **"Sign-in was refused"** - check the credentials on the website first. If your password changes, Home Assistant prompts you to sign in again. The error includes the portal's refusal code.
+- **"The portal has locked this account until HH:MM"** (dialog) or **Repairs: "Northumbrian Water account is locked"** - too many failed sign-ins. Wait until the time shown; the integration signs in again by itself then. Retrying earlier can extend the lock.
+- **"Sign in once on nwl.co.uk"** - the portal wants a CAPTCHA or security answer that this integration cannot give. Sign in on the website once to unlock the account.
 - **Changing the login** - to switch to another email address, open the integration's overflow menu (⋮) and choose **Reconfigure**. The new login must list the same meter. The entry, its device and its statistics are kept.
 - **"This account has no smart meter"** (or closed / landlord) during setup - the portal shows no usage for that account, so there is nothing to import. See [Supported accounts](#supported-accounts).
 - **No data in the Energy dashboard** - check `sensor.*_hours_in_last_import`. If it is 0, the portal has not published anything yet for the window.

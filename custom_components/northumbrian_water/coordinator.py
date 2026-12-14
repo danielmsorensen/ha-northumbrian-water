@@ -46,6 +46,8 @@ from .api import (
     MeterInfo,
     MeterReading,
     NorthumbrianWaterClient,
+    NWLAccountLockedError,
+    NWLAccountLockedWebsiteError,
     NWLApiError,
     NWLAuthError,
     NWLConnectionError,
@@ -65,6 +67,7 @@ from .const import (
     DOMAIN,
     EVENT_NEW_DATA,
     INCIDENT_UPDATE_INTERVAL_MINUTES,
+    LOCKOUT_RETRY_HOURS,
     MAX_BACKFILL_DAYS,
     RETRY_DELAYS_MINUTES,
     REVISION_DAYS,
@@ -86,12 +89,20 @@ ISSUE_METER_NOT_COMMISSIONED = "meter_not_commissioned"
 ISSUE_STALE_READINGS = "stale_readings"
 ISSUE_CURRENCY_MISMATCH = "currency_mismatch"
 ISSUE_ACCOUNT_CLOSED = "account_closed"
+ISSUE_ACCOUNT_LOCKED = "account_locked"
 ISSUE_KINDS = (
     ISSUE_METER_NOT_COMMISSIONED,
     ISSUE_STALE_READINGS,
     ISSUE_CURRENCY_MISMATCH,
     ISSUE_ACCOUNT_CLOSED,
+    ISSUE_ACCOUNT_LOCKED,
 )
+# The account_locked issue's text when only the website can unlock it.
+ACCOUNT_LOCKED_WEBSITE = "account_locked_website"
+
+# The first login after a lock waits this long past its end. Home Assistant
+# may run a scheduled refresh up to a second early.
+LOCK_END_MARGIN = timedelta(minutes=1)
 
 # The portal normally runs a day or two behind. A week with nothing new, while
 # refreshes keep succeeding, means it has stopped publishing for this meter.
@@ -195,6 +206,11 @@ class SavedState:
     last_full_day: date | None = None
     backfilled_from: datetime | None = None
     last_success_time: datetime | None = None
+    # No login before this: the end of the portal's lock on the account, or
+    # the time to try again when it gave none.
+    locked_until: datetime | None = None
+    # Whether only a sign-in on the website clears that lock.
+    lock_website: bool = False
 
 
 # Bump only for a change older code cannot read: a saved state of another
@@ -268,6 +284,14 @@ def cost_statistic_id_for(meter_serial: str) -> str:
     return f"{DOMAIN}:water_cost_{_slug(meter_serial)}"
 
 
+def lock_end_text(moment: datetime) -> str:
+    """Return a lock's end as local HH:MM, with the date if not today."""
+    local = dt_util.as_local(moment)
+    if local.date() == dt_util.now().date():
+        return local.strftime("%H:%M")
+    return local.strftime("%d %b %H:%M")
+
+
 def issue_id_for(kind: str, meter_serial: str) -> str:
     """Return the repair issue id of ``kind`` for one meter."""
     return f"{kind}_{_slug(meter_serial)}"
@@ -325,6 +349,12 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._unsub_grace_end: CALLBACK_TYPE | None = None
         # Failed refreshes since the last success; picks the retry delay.
         self._failed_attempts = 0
+        # No login before this while the portal has the account locked.
+        self._locked_until: datetime | None = None
+        self._lock_website = False
+        self._lock_issue_id = issue_id_for(ISSUE_ACCOUNT_LOCKED, meter.meter_serial)
+        # Set while setup could not bind the account because of a lock.
+        self._bind_pending = False
         self._store = store
         if saved is not None:
             self._restore(saved)
@@ -341,8 +371,10 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._backfilled_from = saved.backfilled_from
         self._last_full_day = saved.last_full_day
         self.location = saved.location
+        self._locked_until = saved.locked_until
+        self._lock_website = saved.lock_website
 
-    def _saved_state(self, result: ImportResult) -> SavedState:
+    def _saved_state(self, result: ImportResult | None) -> SavedState:
         """Return what a restart needs to carry on from ``result``."""
         return SavedState(
             result=result,
@@ -352,6 +384,69 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             location=self.location,
             last_full_day=self._last_full_day,
             last_success_time=self.last_success_time,
+            locked_until=self._locked_until,
+            lock_website=self._lock_website,
+        )
+
+    @property
+    def locked_until(self) -> datetime | None:
+        """No login before this, while the portal has the account locked."""
+        return self._locked_until
+
+    async def async_bind_account(self) -> None:
+        """Log in and select the meter's account, unless the account is locked.
+
+        A lockout does not fail setup: the first refresh after it ends binds
+        the account instead. Any other refusal is left to the caller.
+        """
+        if self._login_held():
+            self._bind_pending = True
+            return
+        try:
+            await self.client.async_bind_account(self.meter)
+        except NWLAccountLockedError as err:
+            self._bind_pending = True
+            await self._async_hold_for_lock(err)
+
+    def _login_held(self) -> bool:
+        """Whether a lock on the account still forbids logging in."""
+        return self._locked_until is not None and dt_util.utcnow() < self._locked_until
+
+    async def _async_hold_for_lock(self, err: NWLAccountLockedError) -> None:
+        """Hold off logging in until the lock ends, and say so in a repair.
+
+        Without a stated end, the wait is an hour or the retry schedule's next
+        delay, whichever is longer. Saved, so a restart does not log in early.
+        """
+        now = dt_util.utcnow()
+        self._lock_website = isinstance(err, NWLAccountLockedWebsiteError)
+        self._locked_until = (
+            err.locked_until
+            if err.locked_until is not None and err.locked_until > now
+            else now + max(timedelta(hours=LOCKOUT_RETRY_HOURS), self._retry_delay())
+        )
+        self._failed_attempts += 1
+        self._schedule_after_lock()
+        await self._store.async_save(self._saved_state(self.data))
+
+    def _schedule_after_lock(self) -> None:
+        """Set the next attempt for just after the lock, and raise the repair."""
+        assert self._locked_until is not None
+        self.update_interval = self._locked_until - dt_util.utcnow() + LOCK_END_MARGIN
+        self._set_progress_failed(IMPORT_RETRYING)
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._lock_issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=(
+                ACCOUNT_LOCKED_WEBSITE if self._lock_website else ISSUE_ACCOUNT_LOCKED
+            ),
+            translation_placeholders={
+                "serial": self.meter.meter_serial,
+                "until": lock_end_text(self._locked_until),
+            },
         )
 
     @property
@@ -397,16 +492,29 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         restores the usual interval. Refused credentials are left to Home
         Assistant, which starts reauth and stops polling.
         """
+        if self._login_held():
+            # Restored after a restart, or a refresh asked for during the
+            # lock: logging in now would only prolong it.
+            self._schedule_after_lock()
+            raise UpdateFailed(
+                f"The NWL account is locked; not logging in before {self._locked_until}"
+            )
         try:
             result = await self._async_import()
         except ConfigEntryAuthFailed:
             raise
+        except NWLAccountLockedError as err:
+            await self._async_hold_for_lock(err)
+            raise UpdateFailed(str(err)) from err
         except Exception:
             self._retry_later()
             raise
         self._failed_attempts = 0
         self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
         self.last_success_time = dt_util.utcnow()
+        self._locked_until = None
+        self._lock_website = False
+        ir.async_delete_issue(self.hass, DOMAIN, self._lock_issue_id)
         await self._store.async_save(self._saved_state(result))
         return result
 
@@ -476,6 +584,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             )
 
         try:
+            if self._bind_pending:
+                await self.client.async_bind_account(self.meter)
+                self._bind_pending = False
             readings, complete, settled = await self._async_fetch_window(
                 today, window_days
             )
@@ -573,10 +684,16 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         instalments: list[Instalment] | None = None
         try:
             transactions = await self.client.async_get_transactions(self.meter)
+        except NWLAccountLockedError:
+            # A session rebuild here hit the lock. Every later call would log
+            # in again, so stop the refresh: _async_update_data holds off.
+            raise
         except NWLError as err:
             failures.append(f"payments: {err}")
         try:
             instalments = await self.client.async_get_payment_plan(self.meter)
+        except NWLAccountLockedError:
+            raise
         except NWLError as err:
             failures.append(f"payment plan: {err}")
         if failures:
@@ -703,6 +820,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         """Await one period call; a failure is logged once, not raised."""
         try:
             buckets = await call
+        except NWLAccountLockedError:
+            raise
         except NWLError as err:
             if name not in self._period_failures:
                 _LOGGER.info("Could not fetch %s's usage total: %s", name, err)
@@ -800,6 +919,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         """
         try:
             reading = await self.client.async_get_meter_reading(self.meter)
+        except NWLAccountLockedError:
+            raise
         except NWLError as err:
             # Info, once, per Home Assistant's log-when-unavailable rule: the
             # entity already shows the outage.
@@ -827,6 +948,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         """
         try:
             account = await self.client.async_get_account_info(self.meter)
+        except NWLAccountLockedError:
+            raise
         except NWLError as err:
             # Info, once, per Home Assistant's log-when-unavailable rule: the
             # entities already show the outage.
@@ -902,6 +1025,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         """
         try:
             alerts = await self.client.async_get_alert_status(self.meter)
+        except NWLAccountLockedError:
+            raise
         except NWLError as err:
             # Info, once, per Home Assistant's log-when-unavailable rule: the
             # entities already show the outage.
@@ -934,14 +1059,16 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # failure, so the import sensor would otherwise stay on "importing".
         self.async_update_listeners()
 
+    def _retry_delay(self) -> timedelta:
+        """Return the backoff schedule's next delay."""
+        delays = RETRY_DELAYS_MINUTES
+        if self._failed_attempts < len(delays):
+            return timedelta(minutes=delays[self._failed_attempts])
+        return timedelta(hours=UPDATE_INTERVAL_HOURS)
+
     def _retry_later(self) -> None:
         """Schedule the next attempt after a failed refresh, backing off."""
-        delays = RETRY_DELAYS_MINUTES
-        self.update_interval = (
-            timedelta(minutes=delays[self._failed_attempts])
-            if self._failed_attempts < len(delays)
-            else timedelta(hours=UPDATE_INTERVAL_HOURS)
-        )
+        self.update_interval = self._retry_delay()
         self._failed_attempts += 1
         self._set_progress_failed(IMPORT_RETRYING)
 

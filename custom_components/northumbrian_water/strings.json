@@ -27,7 +27,7 @@
           "password": "Password"
         },
         "data_description": {
-          "password": "Your current nwl.co.uk password. Several wrong attempts lock the portal account behind a CAPTCHA."
+          "password": "Your current nwl.co.uk password. Several wrong attempts lock the portal account for a while."
         }
       },
       "reconfigure": {
@@ -40,7 +40,10 @@
       }
     },
     "error": {
-      "invalid_auth": "Sign-in was refused. Check the email and password. After several failed attempts the portal locks the account and starts requiring a CAPTCHA, which this integration cannot answer.",
+      "invalid_auth": "Sign-in was refused. Check the email and password. After several failed attempts the portal locks the account for a while.",
+      "account_locked": "The portal has locked this account until {until} after too many failed sign-ins. Wait until then before trying again: every attempt during the lock can extend it.",
+      "account_locked_unknown": "The portal has temporarily locked this account after too many failed sign-ins. Wait a while before trying again: every attempt during the lock can extend it.",
+      "account_locked_website": "The portal has locked this account. Sign in once on nwl.co.uk to unlock it (it may ask for a CAPTCHA or security answer), then try again here.",
       "cannot_connect": "Could not reach the Northumbrian Water portal.",
       "meter_missing": "That meter is no longer listed on this account.",
       "no_accounts": "No water accounts are linked to this login.",
@@ -333,6 +336,14 @@
     "account_closed": {
       "title": "Northumbrian Water account for meter {serial} is closed",
       "description": "Northumbrian Water lists the account for smart meter {serial} as closed, so its portal publishes no more usage for it. The history already imported stays. Remove this entry from Settings > Devices & services > Northumbrian Water. If the account is reopened, this clears itself on the next refresh."
+    },
+    "account_locked": {
+      "title": "Northumbrian Water account is locked",
+      "description": "The Northumbrian Water portal has temporarily locked the login used for meter {serial} after too many failed sign-ins. Home Assistant will not sign in again before {until}, because every attempt during the lock can extend it, and keeps showing the last readings meanwhile. The saved password is probably still right, so there is nothing to re-enter. This clears itself after the next successful sign-in."
+    },
+    "account_locked_website": {
+      "title": "Sign in on nwl.co.uk to unlock your Northumbrian Water account",
+      "description": "The Northumbrian Water portal has locked the login used for meter {serial} until someone signs in on its website, which may ask for a CAPTCHA or security answer that this integration cannot give. Sign in once on nwl.co.uk to unlock it. Home Assistant tries again after {until}, and this clears itself after the next successful sign-in."
     }
   }
 }
