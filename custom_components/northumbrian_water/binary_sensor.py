@@ -94,8 +94,12 @@ class NorthumbrianWaterBinarySensor(NorthumbrianWaterEntity, BinarySensorEntity)
 
     @property
     def available(self) -> bool:
-        """Unavailable rather than off when the alerts could not be read."""
-        return super().available and self._alerts is not None
+        """Unavailable rather than off when the alerts could not be read.
+
+        No grace after a failed refresh, unlike the data entities: a stale
+        "off" would falsely reassure.
+        """
+        return self.coordinator.last_update_success and self._alerts is not None
 
     @property
     def is_on(self) -> bool | None:

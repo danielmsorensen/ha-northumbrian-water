@@ -25,10 +25,11 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import update_coordinator
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -59,12 +60,13 @@ from .api import (
 )
 from .const import (
     CURRENCY_GBP,
+    DATA_GRACE_HOURS,
     DEFAULT_INITIAL_DAYS,
     DOMAIN,
     EVENT_NEW_DATA,
     INCIDENT_UPDATE_INTERVAL_MINUTES,
-    INITIAL_RETRY_MINUTES,
     MAX_BACKFILL_DAYS,
+    RETRY_DELAYS_MINUTES,
     REVISION_DAYS,
     UPDATE_INTERVAL_HOURS,
 )
@@ -290,8 +292,67 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # The property's grid reference from the last account read, for the
         # incident lookup. Kept when a later account read fails.
         self.location: PremiseLocation | None = None
+        self._last_success_time: datetime | None = None
+        self._unsub_grace_end: CALLBACK_TYPE | None = None
+        # Failed refreshes since the last success; picks the retry delay.
+        self._failed_attempts = 0
+
+    @property
+    def last_success_time(self) -> datetime | None:
+        """When a refresh last succeeded.
+
+        Data entities keep showing its result for DATA_GRACE_HOURS after it,
+        through failed refreshes.
+        """
+        return self._last_success_time
+
+    @last_success_time.setter
+    def last_success_time(self, value: datetime | None) -> None:
+        self._last_success_time = value
+        self._cancel_grace_end()
+        if value is None:
+            return
+        # Entities only re-check availability when told to, and a failing
+        # refresh may not run again for hours after the grace runs out.
+        self._unsub_grace_end = async_track_point_in_utc_time(
+            self.hass,
+            self._async_grace_ended,
+            value + timedelta(hours=DATA_GRACE_HOURS),
+        )
+
+    @property
+    def within_grace(self) -> bool:
+        """Whether the last successful refresh is recent enough to show."""
+        last = self._last_success_time
+        return last is not None and dt_util.utcnow() - last < timedelta(
+            hours=DATA_GRACE_HOURS
+        )
+
+    async def async_shutdown(self) -> None:
+        """Cancel the grace timer along with the refresh schedule."""
+        self._cancel_grace_end()
+        await super().async_shutdown()
 
     async def _async_update_data(self) -> ImportResult:
+        """Import, then set when the next attempt is due.
+
+        A failure, expected or not, retries on the backoff schedule; a success
+        restores the usual interval. Refused credentials are left to Home
+        Assistant, which starts reauth and stops polling.
+        """
+        try:
+            result = await self._async_import()
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception:
+            self._retry_later()
+            raise
+        self._failed_attempts = 0
+        self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
+        self.last_success_time = dt_util.utcnow()
+        return result
+
+    async def _async_import(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
         # The first run after a restart reaches back further, so a new install
         # arrives with usable history instead of a single day.
@@ -299,7 +360,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         window_days = self.lookback_days
         if initial:
             window_days = max(self.lookback_days, DEFAULT_INITIAL_DAYS)
-            _LOGGER.info(
+            # Once, not on every retry of a failing first import.
+            log = _LOGGER.debug if self._failed_attempts else _LOGGER.info
+            log(
                 "Importing up to %s days of hourly readings for meter %s; this "
                 "takes a few minutes",
                 window_days,
@@ -358,14 +421,10 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             # rebuilds a dropped session in-band, so reaching here means the
             # rebuild failed too -- a portal fault, not a credential one.
             # Retrying quietly is right; prompting for a password is not.
-            self._retry_sooner_if_initial(initial)
-            self._set_progress_failed(IMPORT_RETRYING)
             raise UpdateFailed(str(err)) from err
         except NWLConnectionError as err:
             # Before NWLApiError, which it subclasses: the portal is down or
             # the network is, which is an outage rather than a fault.
-            self._retry_sooner_if_initial(initial)
-            self._set_progress_failed(IMPORT_RETRYING)
             raise _UpdateFailedUnreachable(str(err)) from err
         except NWLAuthError as err:
             # Surfaces in the UI as a re-authentication prompt rather than as a
@@ -373,14 +432,11 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             self._set_progress_failed(IMPORT_FAILED)
             raise ConfigEntryAuthFailed(str(err)) from err
         except NWLApiError as err:
-            self._retry_sooner_if_initial(initial)
-            self._set_progress_failed(IMPORT_RETRYING)
             raise UpdateFailed(str(err)) from err
 
         self._did_initial_import = True
         if backfill:
             self._backfilled_from = oldest
-        self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
         if initial:
             _LOGGER.info(
                 "Imported %s hours of readings for meter %s",
@@ -810,15 +866,32 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
             if status == IMPORT_RETRYING and self.update_interval
             else None
         )
+        # Home Assistant does not notify listeners of a failure that follows a
+        # failure, so the import sensor would otherwise stay on "importing".
+        self.async_update_listeners()
 
-    def _retry_sooner_if_initial(self, initial: bool) -> None:
-        """Retry a failed first import soon, not after a full interval.
+    def _retry_later(self) -> None:
+        """Schedule the next attempt after a failed refresh, backing off."""
+        delays = RETRY_DELAYS_MINUTES
+        self.update_interval = (
+            timedelta(minutes=delays[self._failed_attempts])
+            if self._failed_attempts < len(delays)
+            else timedelta(hours=UPDATE_INTERVAL_HOURS)
+        )
+        self._failed_attempts += 1
+        self._set_progress_failed(IMPORT_RETRYING)
 
-        Setup no longer waits for the first import, so Home Assistant's own
-        setup retry does not cover it.
-        """
-        if initial:
-            self.update_interval = timedelta(minutes=INITIAL_RETRY_MINUTES)
+    @callback
+    def _async_grace_ended(self, _now: datetime) -> None:
+        """Let the data entities go unavailable now the grace has run out."""
+        self._unsub_grace_end = None
+        self.async_update_listeners()
+
+    def _cancel_grace_end(self) -> None:
+        """Cancel the pending end-of-grace timer, if any."""
+        if self._unsub_grace_end is not None:
+            self._unsub_grace_end()
+            self._unsub_grace_end = None
 
     async def _async_fetch_window(
         self, today: date, window_days: int
