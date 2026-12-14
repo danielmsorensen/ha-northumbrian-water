@@ -85,19 +85,6 @@ async def async_setup_entry(
     store = state_store(hass, entry.entry_id)
     saved = await store.async_load()
 
-    try:
-        # Logs in and selects this meter's account in the portal session, which
-        # the usage endpoints need before they will return anything.
-        await client.async_bind_account(meter)
-    except NWLSessionError as err:
-        # Checked first: it subclasses NWLAuthError but means the portal
-        # dropped the session, which a retry fixes and a new password does not.
-        raise ConfigEntryNotReady(str(err)) from err
-    except NWLAuthError as err:
-        raise ConfigEntryAuthFailed(str(err)) from err
-    except NWLApiError as err:
-        raise ConfigEntryNotReady(str(err)) from err
-
     coordinator = NorthumbrianWaterCoordinator(
         hass,
         entry,
@@ -108,6 +95,21 @@ async def async_setup_entry(
         saved=saved,
         write_cost=entry.options.get(CONF_COST_STATISTIC, DEFAULT_COST_STATISTIC),
     )
+
+    try:
+        # Logs in and selects this meter's account in the portal session, which
+        # the usage endpoints need before they will return anything. While
+        # the portal has the account locked it neither logs in nor fails: the
+        # first refresh after the lock does it.
+        await coordinator.async_bind_account()
+    except NWLSessionError as err:
+        # Checked first: it subclasses NWLAuthError but means the portal
+        # dropped the session, which a retry fixes and a new password does not.
+        raise ConfigEntryNotReady(str(err)) from err
+    except NWLAuthError as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except NWLApiError as err:
+        raise ConfigEntryNotReady(str(err)) from err
 
     # No refresh here: it needs the location, saved or from the background
     # import below. A failure only leaves the incident sensor unavailable until

@@ -30,6 +30,9 @@ unsettled_window_days = _plan.unsettled_window_days
 LastStatistic = _plan.LastStatistic
 NorthumbrianWaterClient = _api.NorthumbrianWaterClient
 NWLConnectionError = _api.NWLConnectionError
+NWLAuthError = _api.NWLAuthError
+NWLAccountLockedError = _api.NWLAccountLockedError
+NWLAccountLockedWebsiteError = _api.NWLAccountLockedWebsiteError
 _decode_jwt_expiry = _api._decode_jwt_expiry
 _is_unauthorized = _api._is_unauthorized
 _loads = _api._loads
@@ -47,6 +50,8 @@ parse_payment_plan = _api.parse_payment_plan
 last_payment = _api.last_payment
 NWLApiError = _api.NWLApiError
 full_day_hours = _api.full_day_hours
+parse_login_refusal = _api.parse_login_refusal
+LoginRefusal = _api.LoginRefusal
 
 LONDON = ZoneInfo("Europe/London")
 FAILURES: list[str] = []
@@ -959,6 +964,9 @@ class _FakeResponse:
     async def text(self) -> str:
         return self._body
 
+    async def read(self) -> bytes:
+        return self._body.encode()
+
 
 class _FakeSession:
     """Raises ``error`` on request, or answers with ``response``."""
@@ -976,6 +984,10 @@ class _FakeSession:
             raise self._error
         assert self._response is not None
         return self._response
+
+    def get(self, *args: object, **kwargs: object) -> _FakeResponse:
+        """The page load that primes the session before a login."""
+        return _FakeResponse(200, "<html></html>")
 
 
 def _request_error(session: _FakeSession) -> Exception | None:
@@ -1403,6 +1415,172 @@ def test_payment_plan() -> None:
     check("no schedule key", raises({"Status": {"Code": "0"}}), True)
 
 
+def _refusal_body(code: object, description: object = None, **data: object) -> dict:
+    """A login refusal as the portal wraps LoginRadius's error."""
+    return {
+        "Response": None,
+        "RestException": {
+            "Description": description,
+            "ErrorCode": code,
+            "Message": "Error",
+            "IsProviderError": False,
+            "ProviderErrorResponse": None,
+            **({"Data": data} if data else {}),
+        },
+    }
+
+
+def test_login_refusal() -> None:
+    """The refusal's code, description and lock end, however they are sent."""
+    print("login refusal")
+    refusal = parse_login_refusal(
+        _refusal_body(
+            1198,
+            "Your account has been locked, please try again after sometime.",
+            LoginLockedTimeout="2026-12-14T15:30:00.000Z",
+        )
+    )
+    check("1198 code", refusal.code, 1198)
+    check(
+        "1198 lock end",
+        refusal.locked_until,
+        datetime(2026, 12, 14, 15, 30, tzinfo=UTC),
+    )
+    check(
+        "1198 description",
+        refusal.description,
+        "Your account has been locked, please try again after sometime.",
+    )
+    check(
+        "1198 without timeout",
+        parse_login_refusal(_refusal_body("1198")).locked_until,
+        None,
+    )
+    check(
+        "unreadable timeout",
+        parse_login_refusal(
+            _refusal_body(1198, LoginLockedTimeout="soon")
+        ).locked_until,
+        None,
+    )
+    # The browser reads a stamp without an offset as local time.
+    check(
+        "timeout without offset is UK time",
+        parse_login_refusal(
+            _refusal_body(1198, LoginLockedTimeout="2026-07-14T15:30:00")
+        ).locked_until,
+        datetime(2026, 7, 14, 14, 30, tzinfo=UTC),
+    )
+    check("string code", parse_login_refusal(_refusal_body("966")).code, 966)
+    check("padded string code", parse_login_refusal(_refusal_body(" 938 ")).code, 938)
+    check("missing code", parse_login_refusal(_refusal_body(None)).code, None)
+    check("non-numeric code", parse_login_refusal(_refusal_body("abc")).code, None)
+    check(
+        "no RestException",
+        parse_login_refusal({"Response": None}),
+        LoginRefusal(code=None, description=None, locked_until=None),
+    )
+    check(
+        "RestException not an object",
+        parse_login_refusal({"RestException": "boom"}).code,
+        None,
+    )
+    check(
+        "success is no refusal",
+        parse_login_refusal({"Response": {"access_token": "t"}}),
+        None,
+    )
+    check("not an object is no refusal", parse_login_refusal([1, 2]), None)
+    # LoginRadius's own error object, should a 401/403 pass it through bare.
+    bare = _refusal_body(1198, LoginLockedTimeout="2026-12-14T15:30:00Z")
+    refusal = parse_login_refusal(bare["RestException"])
+    check(
+        "bare LoginRadius error",
+        (refusal.code, refusal.locked_until),
+        (1198, datetime(2026, 12, 14, 15, 30, tzinfo=UTC)),
+    )
+
+
+LOGIN_EMAIL = "user@example.invalid"
+LOGIN_PASSWORD = "s3cret-pw"
+
+
+def _login_error(status: int, body: object) -> Exception | None:
+    """Log in against a portal answering the login with ``body``."""
+    session = _FakeSession(response=_FakeResponse(status, json.dumps(body)))
+    client = NorthumbrianWaterClient(session, LOGIN_EMAIL, LOGIN_PASSWORD)
+    try:
+        asyncio.run(client.async_login())
+    except Exception as err:  # noqa: BLE001 - the type is what is checked
+        return err
+    return None
+
+
+def test_login_refusal_errors() -> None:
+    """Each refusal code maps to its error, whether sent as 200 or 401/403."""
+    print("login refusal errors")
+    lock_end = "2026-12-14T15:30:00.000Z"
+    for status in (200, 401, 403):
+        err = _login_error(status, _refusal_body(966, "Invalid password"))
+        check(f"{status} 966 is NWLAuthError", type(err), NWLAuthError)
+        check(f"{status} 966 message has code", "966" in str(err), True)
+        err = _login_error(status, _refusal_body("938"))
+        check(f"{status} 938 is NWLAuthError", type(err), NWLAuthError)
+        check(f"{status} 938 message has code", "938" in str(err), True)
+        err = _login_error(status, _refusal_body("1198", LoginLockedTimeout=lock_end))
+        check(
+            f"{status} 1198 is NWLAccountLockedError", type(err), NWLAccountLockedError
+        )
+        check(
+            f"{status} 1198 lock end",
+            getattr(err, "locked_until", None),
+            datetime(2026, 12, 14, 15, 30, tzinfo=UTC),
+        )
+        check(f"{status} 1198 no reauth", isinstance(err, NWLAuthError), False)
+        for code in (1132, 1148, 991):
+            err = _login_error(status, _refusal_body(code))
+            check(
+                f"{status} {code} is website unlock",
+                type(err),
+                NWLAccountLockedWebsiteError,
+            )
+            check(f"{status} {code} no reauth", isinstance(err, NWLAuthError), False)
+            check(f"{status} {code} no lock end", err.locked_until, None)
+        err = _login_error(status, _refusal_body(4242, "Something new"))
+        check(f"{status} unknown is NWLAuthError", type(err), NWLAuthError)
+        check(
+            f"{status} unknown message has code and description",
+            "4242" in str(err) and "Something new" in str(err),
+            True,
+        )
+
+    err = _login_error(200, _refusal_body(1198))
+    check(
+        "1198 without timeout",
+        (type(err), err.locked_until),
+        (NWLAccountLockedError, None),
+    )
+    err = _login_error(200, {"Response": None})
+    check("no code is NWLAuthError", type(err), NWLAuthError)
+    err = _login_error(401, "not a refusal")
+    check("bare 401 is NWLAuthError", type(err), NWLAuthError)
+
+    # The credentials never reach an error message.
+    for body in (
+        _refusal_body(966, f"Invalid {LOGIN_EMAIL}"),
+        _refusal_body(1198, LoginLockedTimeout=lock_end),
+        _refusal_body(1132),
+        _refusal_body(4242, f"{LOGIN_EMAIL} {LOGIN_PASSWORD}"),
+        _refusal_body(4242, f"No account for {LOGIN_EMAIL.upper()}"),
+    ):
+        text = str(_login_error(200, body)).lower()
+        check(
+            f"no credentials in {text[:40]!r}",
+            LOGIN_EMAIL.lower() in text or LOGIN_PASSWORD.lower() in text,
+            False,
+        )
+
+
 def main() -> int:
     for test in (
         test_hourly_summer,
@@ -1441,6 +1619,8 @@ def main() -> int:
         test_usage_band,
         test_transactions,
         test_payment_plan,
+        test_login_refusal,
+        test_login_refusal_errors,
     ):
         test()
         print()

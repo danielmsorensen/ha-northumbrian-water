@@ -29,6 +29,8 @@ from homeassistant.helpers.selector import (
 from .api import (
     MeterInfo,
     NorthumbrianWaterClient,
+    NWLAccountLockedError,
+    NWLAccountLockedWebsiteError,
     NWLAccountNotSupportedError,
     NWLApiError,
     NWLAuthError,
@@ -47,6 +49,7 @@ from .const import (
     DEFAULT_LOOKBACK_DAYS,
     DOMAIN,
 )
+from .coordinator import lock_end_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,9 +70,12 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
         self._meters: list[MeterInfo] = []
         self._email: str = ""
         self._password: str = ""
+        # Fills the account_locked error's {until}.
+        self._error_placeholders: dict[str, str] = {}
 
     async def _async_discover(self, email: str, password: str) -> dict[str, str]:
         """Log in and list the meters. Returns form errors, empty when fine."""
+        self._error_placeholders = {}
         # Own cookie jar, as in setup. No auto cleanup: a flow has no entry to
         # unload, so the session would live until HA stops; detach it instead
         # (HA blocks close() on its sessions).
@@ -89,6 +95,17 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             await client.async_login()
             self._meters = await client.async_discover_meters()
+        except NWLAccountLockedWebsiteError as err:
+            _LOGGER.debug("Account locked until signed in on the website: %s", err)
+            return {"base": "account_locked_website"}
+        except NWLAccountLockedError as err:
+            # Not invalid_auth: the password may be right, and retrying it
+            # before the lock ends only prolongs the lock.
+            _LOGGER.debug("Account locked: %s", err)
+            if err.locked_until is None:
+                return {"base": "account_locked_unknown"}
+            self._error_placeholders = {"until": lock_end_text(err.locked_until)}
+            return {"base": "account_locked"}
         except NWLSessionError as err:
             # Checked before NWLAuthError, which it subclasses: the portal
             # dropped the session rather than refusing the credentials, so
@@ -128,7 +145,10 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_meter()
 
         return self.async_show_form(
-            step_id="user", data_schema=STEP_USER_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=STEP_USER_SCHEMA,
+            description_placeholders=self._error_placeholders,
+            errors=errors,
         )
 
     async def async_step_meter(
@@ -217,7 +237,7 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
-            description_placeholders={"email": self._email},
+            description_placeholders={**self._error_placeholders, "email": self._email},
             errors=errors,
         )
 
@@ -252,7 +272,10 @@ class NorthumbrianWaterConfigFlow(ConfigFlow, domain=DOMAIN):
                 STEP_USER_SCHEMA,
                 {CONF_EMAIL: self._email or entry.data[CONF_EMAIL]},
             ),
-            description_placeholders={"meter_serial": entry.data[CONF_METER_SERIAL]},
+            description_placeholders={
+                **self._error_placeholders,
+                "meter_serial": entry.data[CONF_METER_SERIAL],
+            },
             errors=errors,
         )
 

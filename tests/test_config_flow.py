@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
@@ -12,6 +15,8 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.northumbrian_water.api import (
+    NWLAccountLockedError,
+    NWLAccountLockedWebsiteError,
     NWLApiError,
     NWLAuthError,
     NWLSessionError,
@@ -23,7 +28,7 @@ from custom_components.northumbrian_water.const import (
     DOMAIN,
 )
 
-from .conftest import ENTRY_DATA, METER, OTHER_METER, PASSWORD
+from .conftest import ENTRY_DATA, METER, NOW, OTHER_METER, PASSWORD
 
 pytestmark = pytest.mark.usefixtures("recorder_mock", "mock_setup_entry")
 
@@ -320,6 +325,68 @@ async def test_reconfigure_meter_not_on_login(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert mock_config_entry.data[CONF_EMAIL] == "new@example.com"
+
+
+async def _submit_login(
+    hass: HomeAssistant, entry: MockConfigEntry, step: str
+) -> dict[str, Any]:
+    """Open ``step``'s form and submit a login."""
+    if step == "user":
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        user_input = USER_INPUT
+    elif step == "reauth":
+        result = await entry.start_reauth_flow(hass)
+        user_input = {CONF_PASSWORD: "new-password"}
+    else:
+        result = await entry.start_reconfigure_flow(hass)
+        user_input = NEW_LOGIN
+    return await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+
+
+@pytest.mark.parametrize("step", ["user", "reauth", "reconfigure"])
+@pytest.mark.parametrize(
+    ("error", "expected", "until"),
+    [
+        (
+            NWLAccountLockedError("locked", datetime(2026, 1, 20, 18, 40, tzinfo=UTC)),
+            "account_locked",
+            "18:40",
+        ),
+        # Ends tomorrow, so the date is shown too.
+        (
+            NWLAccountLockedError("locked", datetime(2026, 1, 21, 8, 15, tzinfo=UTC)),
+            "account_locked",
+            "21 Jan 08:15",
+        ),
+        (NWLAccountLockedError("locked"), "account_locked_unknown", None),
+        (NWLAccountLockedWebsiteError("captcha"), "account_locked_website", None),
+    ],
+)
+async def test_lockout_shown_on_every_form(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    step: str,
+    error: Exception,
+    expected: str,
+    until: str | None,
+) -> None:
+    """A locked account says so, with the lock's end, instead of 'invalid_auth'."""
+    await hass.config.async_set_time_zone("Europe/London")
+    freezer.move_to(NOW)
+    mock_config_entry.add_to_hass(hass)
+    mock_client.async_login.side_effect = error
+
+    result = await _submit_login(hass, mock_config_entry, step)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": expected}
+    if until is not None:
+        assert result["description_placeholders"]["until"] == until
+    assert mock_config_entry.data == ENTRY_DATA
 
 
 async def test_options_flow(
