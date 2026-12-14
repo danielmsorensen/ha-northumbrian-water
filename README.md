@@ -76,7 +76,7 @@ Pick the *statistics* above, not one of this integration's sensors. The consumpt
 
 ## How it behaves
 
-- **Readings arrive late.** The portal publishes smart meter reads a day or two after the fact, and occasionally backfills an hour it had previously reported as empty. The integration therefore refreshes every 6 hours and re-imports every day in a rolling window (10 days by default, adjustable from 2 to 60 under the integration's **Configure** button) that is not yet complete with actual reads, plus always the last 3 days, recomputing the running total each time. The first refresh after a restart reaches back 30 days. It runs in the background and takes a few minutes, so right after setup the sensors show *unknown* until it finishes. After longer downtime the integration fills the gap since the last stored reading (up to 90 days), and the running total carries on from where it stopped rather than resetting.
+- **Readings arrive late.** The portal publishes smart meter reads a day or two after the fact, and occasionally backfills an hour it had previously reported as empty. The integration therefore refreshes every 6 hours and re-imports every day in a rolling window (10 days by default, adjustable from 2 to 60 under the integration's **Configure** button) that is not yet complete with actual reads, plus always the last 3 days, recomputing the running total each time. The first import, when Home Assistant holds no history for the meter, reaches back 30 days. It runs in the background and takes a few minutes, so right after setup the sensors show *unknown* until it finishes. After a restart or reload the sensors show their last values straight away, and the refresh that follows fetches only the days not yet settled. After longer downtime the integration fills the gap since the last stored reading (up to 90 days), and the running total carries on from where it stopped rather than resetting.
 
 - **A failed refresh retries soon and backs off.** If the portal fails, the next attempt follows after 15 minutes, then 30 minutes, 1, 2 and 4 hours, then every 6 hours until one succeeds, which restores the 6 hour cycle. Meanwhile the sensors keep their last values for up to 24 hours after the last successful refresh, then show *unavailable*. The leak and high usage alerts show *unavailable* as soon as a refresh fails, so a stale *off* never reassures. The `history_import` sensor shows *Retrying* and the `next_attempt` time.
 
@@ -99,7 +99,7 @@ The config entry is titled `NWL meter <last 4 characters of the serial>`, so scr
 | `sensor.*_last_month_usage`, `sensor.*_last_month_cost` | Last calendar month. Unknown if the portal has no data for it. |
 | `sensor.*_this_year_usage`, `sensor.*_this_year_cost` | This calendar year so far. |
 | `sensor.*_last_reading_time` | Timestamp of the most recent hour imported - how far the data actually reaches. Diagnostic, **disabled by default**. |
-| `sensor.*_history_import` | *Importing*, *Complete*, *Retrying* or *Failed*, with progress (%), days fetched, an estimated finish time and, while retrying, the next attempt as attributes. Watch this after setup or a restart, when the first 30 day import takes a few minutes. Diagnostic. |
+| `sensor.*_history_import` | *Importing*, *Complete*, *Retrying* or *Failed*, with progress (%), days fetched, an estimated finish time and, while retrying, the next attempt as attributes. Watch this after setup, when the first 30 day import takes a few minutes. Diagnostic. |
 | `sensor.*_hours_in_last_import` | Hours written by the last refresh, with both statistic ids as attributes. Diagnostic, **disabled by default**. |
 | `binary_sensor.*_leak_alert` | On while the portal reports a suspected leak. The same alert the NWL app sends. |
 | `binary_sensor.*_high_usage_alert` | On while the portal reports unusually high consumption. |
@@ -145,7 +145,7 @@ automation:
 
 Replace `SERIAL` with your meter serial in lower case, or copy the entity id from the device page.
 
-The two diagnostics are off unless you turn them on, from the entity's settings on the device page. They are worth enabling if the Energy dashboard ever looks wrong: `last_reading_time` shows whether the portal is still publishing, and `hours_in_last_import` shows whether the last refresh wrote anything. Note that `hours_in_last_import` counts the last refresh's *window*, not the whole history, so it reads around 700 just after a restart or reload (30 day re-import) and around 50 to 100 on routine refreshes (only the days not yet settled).
+The two diagnostics are off unless you turn them on, from the entity's settings on the device page. They are worth enabling if the Energy dashboard ever looks wrong: `last_reading_time` shows whether the portal is still publishing, and `hours_in_last_import` shows whether the last refresh wrote anything. Note that `hours_in_last_import` counts the last refresh's *window*, not the whole history, so it reads around 700 after the first import (30 days) and around 50 to 100 on routine refreshes and after a restart (only the days not yet settled).
 
 The alerts are worked out by Northumbrian Water from the meter's readings, so they lag the real event by however long the portal takes to publish, and are checked on every refresh (every 6 hours). If the portal cannot be asked, or the latest refresh failed, they show *unavailable* rather than *off*. The raw alert codes are in the `alert_codes` attribute.
 
@@ -155,7 +155,7 @@ A day is complete when all its hours are in: 23 on the day the clocks go forward
 
 ### Event
 
-When a newer complete day is published, the integration fires `northumbrian_water_new_data` once, with `entry_id`, `day` (`YYYY-MM-DD`), `litres` and `cost`. It is not fired for the day already complete when Home Assistant starts. For example:
+When a newer complete day is published, the integration fires `northumbrian_water_new_data` once, with `entry_id`, `day` (`YYYY-MM-DD`), `litres` and `cost`. It is not fired for the first complete day after setup, nor again for a day already announced before a restart; a day published while Home Assistant was down is announced once it is back. For example:
 
 ```yaml
 automation:

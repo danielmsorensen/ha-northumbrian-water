@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Awaitable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from typing import Any, TypedDict, cast
@@ -76,6 +76,7 @@ from .statistics_plan import (
     refresh_window_days,
     unsettled_window_days,
 )
+from .store import DataclassStore
 from .usage import AVERAGE_DAYS, DailyAverage, daily_average
 
 _LOGGER = logging.getLogger(__name__)
@@ -182,6 +183,32 @@ class ImportResult:
     latest_day_estimated_hours: int | None = None
 
 
+@dataclass(slots=True)
+class SavedState:
+    """What the coordinator keeps across restarts and reloads."""
+
+    result: ImportResult | None = None
+    complete_days: set[date] = field(default_factory=set)
+    settled_days: set[date] = field(default_factory=set)
+    # Private: never log it or put it in diagnostics.
+    location: PremiseLocation | None = field(default=None, repr=False)
+    last_full_day: date | None = None
+    backfilled_from: datetime | None = None
+    last_success_time: datetime | None = None
+
+
+# Bump only for a change older code cannot read: a saved state of another
+# version is dropped. A field added with a default needs no bump.
+STATE_STORAGE_VERSION = 1
+
+
+def state_store(hass: HomeAssistant, entry_id: str) -> DataclassStore[SavedState]:
+    """Return the store of one config entry's saved state."""
+    return DataclassStore(
+        hass, STATE_STORAGE_VERSION, f"{DOMAIN}.{entry_id}", SavedState
+    )
+
+
 class PeriodTotals(TypedDict):
     """The portal's own period totals, as ``ImportResult`` fields."""
 
@@ -257,6 +284,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         meter: MeterInfo,
         lookback_days: int,
         *,
+        store: DataclassStore[SavedState],
+        saved: SavedState | None = None,
         write_cost: bool = True,
     ) -> None:
         super().__init__(
@@ -285,8 +314,8 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._period_failures: set[str] = set()
         # Days in the lookback window that the last fetch of each found
         # complete, and the subset with no estimated hours. Routine refreshes
-        # skip settled days; empty after a restart, so the first refresh
-        # fetches its whole window.
+        # skip settled days. Saved across restarts; without saved state the
+        # first refresh fetches its whole window.
         self._complete_days: set[date] = set()
         self._settled_days: set[date] = set()
         # The property's grid reference from the last account read, for the
@@ -296,6 +325,34 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._unsub_grace_end: CALLBACK_TYPE | None = None
         # Failed refreshes since the last success; picks the retry delay.
         self._failed_attempts = 0
+        self._store = store
+        if saved is not None:
+            self._restore(saved)
+
+    def _restore(self, saved: SavedState) -> None:
+        """Carry on from the state saved before a restart or reload."""
+        # Assigned through the property, so the grace runs from the saved time.
+        self.last_success_time = saved.last_success_time
+        # Past the grace the entities would show it as unavailable anyway.
+        if self.within_grace:
+            self.data = saved.result
+        self._complete_days = set(saved.complete_days)
+        self._settled_days = set(saved.settled_days)
+        self._backfilled_from = saved.backfilled_from
+        self._last_full_day = saved.last_full_day
+        self.location = saved.location
+
+    def _saved_state(self, result: ImportResult) -> SavedState:
+        """Return what a restart needs to carry on from ``result``."""
+        return SavedState(
+            result=result,
+            complete_days=set(self._complete_days),
+            settled_days=set(self._settled_days),
+            backfilled_from=self._backfilled_from,
+            location=self.location,
+            last_full_day=self._last_full_day,
+            last_success_time=self.last_success_time,
+        )
 
     @property
     def last_success_time(self) -> datetime | None:
@@ -350,13 +407,27 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         self._failed_attempts = 0
         self.update_interval = timedelta(hours=UPDATE_INTERVAL_HOURS)
         self.last_success_time = dt_util.utcnow()
+        await self._store.async_save(self._saved_state(result))
         return result
 
     async def _async_import(self) -> ImportResult:
         """Pull the recent window and reconcile it with what is already stored."""
-        # The first run after a restart reaches back further, so a new install
-        # arrives with usable history instead of a single day.
-        initial = not self._did_initial_import
+        last = await self._async_last_statistic(self.statistic_id)
+        # A cost statistic that is switched off stops advancing, so it must
+        # not drag the backfill back to when it was turned off.
+        cost_last = (
+            await self._async_last_statistic(self.cost_statistic_id)
+            if self.write_cost
+            else None
+        )
+        # With no history stored for a statistic being written (a new install,
+        # or cost just switched on), the first import reaches back further, so
+        # it arrives with usable history instead of a few days. Once per run:
+        # a meter that publishes nothing would otherwise repeat it every
+        # refresh.
+        initial = not self._did_initial_import and (
+            last is None or (self.write_cost and cost_last is None)
+        )
         window_days = self.lookback_days
         if initial:
             window_days = max(self.lookback_days, DEFAULT_INITIAL_DAYS)
@@ -374,14 +445,6 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
         # the two statistics decides, so neither is left with a gap. Once per
         # stored row: if the portal had nothing newer, every later refresh
         # would repeat the same long fetch for nothing.
-        last = await self._async_last_statistic(self.statistic_id)
-        # A cost statistic that is switched off stops advancing, so it must
-        # not drag the backfill back to when it was turned off.
-        cost_last = (
-            await self._async_last_statistic(self.cost_statistic_id)
-            if self.write_cost
-            else None
-        )
         oldest = min((stat.start for stat in (last, cost_last) if stat), default=None)
         if oldest == self._backfilled_from:
             oldest = None
@@ -653,8 +716,9 @@ class NorthumbrianWaterCoordinator(DataUpdateCoordinator[ImportResult]):
     def _async_fire_new_data(self, result: ImportResult) -> None:
         """Fire EVENT_NEW_DATA once when a newer complete day is published.
 
-        Not fired for the day already complete at start-up, or every restart
-        would repeat it.
+        Not fired for the first complete day a fresh install sees. The last
+        announced day is saved, so a restart does not repeat it but does
+        announce a day published while Home Assistant was down.
         """
         day = result.latest_day
         if not result.latest_day_complete or day is None:
@@ -1176,10 +1240,10 @@ class NorthumbrianWaterIncidentCoordinator(DataUpdateCoordinator[list[SupplyInci
 
     @callback
     def async_readings_updated(self) -> None:
-        """Poll as soon as an account read first supplies the location.
+        """Poll as soon as the location is known, if not polled yet.
 
-        The history import runs in the background after setup, so the location
-        is not known when this coordinator is created.
+        Called at setup, for a saved location, and after each readings
+        refresh, since a first install learns it from the background import.
         """
         if self.data is None and self._readings.location is not None:
             self.config_entry.async_create_background_task(
