@@ -27,3 +27,8 @@ class NorthumbrianWaterEntity(CoordinatorEntity[NorthumbrianWaterCoordinator]):
             serial_number=serial,
             configuration_url=f"{BASE_URL}/account/",
         )
+
+    @property
+    def available(self) -> bool:
+        """Keep the last values through failed refreshes, within the grace."""
+        return self.coordinator.last_update_success or self.coordinator.within_grace

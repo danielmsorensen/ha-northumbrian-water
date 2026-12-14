@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -17,12 +17,12 @@ from custom_components.northumbrian_water.api import (
     NWLAuthError,
     NWLSessionError,
 )
-from custom_components.northumbrian_water.const import DOMAIN, INITIAL_RETRY_MINUTES
+from custom_components.northumbrian_water.const import DOMAIN, RETRY_DELAYS_MINUTES
 from custom_components.northumbrian_water.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .conftest import METER, NOW, FakePortal
+from .conftest import METER, NOW, FakePortal, reauth_started
 
 pytestmark = pytest.mark.usefixtures("recorder_mock")
 
@@ -79,7 +79,7 @@ async def test_setup_errors(
     await _setup(hass, mock_config_entry, freezer)
 
     assert mock_config_entry.state is state
-    assert _reauth_started(hass) is (state is ConfigEntryState.SETUP_ERROR)
+    assert reauth_started(hass) is (state is ConfigEntryState.SETUP_ERROR)
 
 
 @pytest.mark.parametrize(
@@ -109,16 +109,9 @@ async def test_first_import_errors(
     assert mock_config_entry.state is ConfigEntryState.LOADED
     coordinator = mock_config_entry.runtime_data.coordinator
     assert coordinator.last_update_success is False
-    assert _reauth_started(hass) is reauth
+    assert reauth_started(hass) is reauth
     if not reauth:
-        assert coordinator.update_interval == timedelta(minutes=INITIAL_RETRY_MINUTES)
-
-
-def _reauth_started(hass: HomeAssistant) -> bool:
-    return any(
-        flow["context"]["source"] == SOURCE_REAUTH
-        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
-    )
+        assert coordinator.update_interval == timedelta(minutes=RETRY_DELAYS_MINUTES[0])
 
 
 async def test_sensors(

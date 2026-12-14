@@ -10,11 +10,11 @@ This is the technical companion to the user-facing [README](../README.md). It co
 | `custom_components/northumbrian_water/coordinator.py` | `DataUpdateCoordinator` that fetches the window and writes external statistics. |
 | `custom_components/northumbrian_water/sensor.py` | The summary and diagnostic sensors, and the history import status. |
 | `custom_components/northumbrian_water/binary_sensor.py` | Leak and high usage alerts, supply incident near home. |
-| `custom_components/northumbrian_water/entity.py` | Base entity: unique id and device info. |
+| `custom_components/northumbrian_water/entity.py` | Base entity: unique id, device info, and availability that rides out failed refreshes for 24 hours. |
 | `custom_components/northumbrian_water/sensor.py` | Usage summary, account (billing and meter) and diagnostic sensors. |
 | `custom_components/northumbrian_water/config_flow.py` | Setup, meter picker, reauth, and the options flow (lookback days). |
 | `custom_components/northumbrian_water/diagnostics.py` | Diagnostics download, with credentials and identifiers redacted. |
-| `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), first-import retry (15 minutes), incident poll (60 minutes). |
+| `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), retry backoff after a failed refresh (15 minutes doubling to 4 hours, then 6 hours), data grace (24 hours), incident poll (60 minutes). |
 | `custom_components/northumbrian_water/statistics_plan.py` | Pure, HA-free decisions for each refresh: how far back to fetch and which sum to continue from. |
 | `custom_components/northumbrian_water/brand/` | Icons and logos that HA 2026.3+ serves directly. Keep the `@2x` icons: HA's fallback for `dark_icon@2x.png` skips `dark_icon.png`, so without them dark mode shows the navy icon. |
 | `tools/` | Offline parsing tests and live diagnostic scripts (see [Testing](#testing)). |
@@ -52,7 +52,7 @@ The incident coordinator is not refreshed at setup: it needs the location, which
 
 `async_setup_entry` builds a dedicated client session with its own `aiohttp.CookieJar`, so the portal's cookies never mix with the rest of Home Assistant. It then calls `async_bind_account` before the first refresh, because the usage endpoints only work after the account walk (see [API traps](#api-traps)).
 
-That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. Entities are unknown (alerts unavailable) until it lands. Because setup no longer covers it, a failed first import is retried every 15 minutes rather than after a full 6 hour interval, and an auth failure starts reauth through the coordinator's `config_entry`.
+That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. Entities are unknown (alerts unavailable) until it lands. Because setup no longer covers it, a failed first import retries on the backoff schedule (see [Error model](#error-model)) like any failed refresh, and an auth failure starts reauth through the coordinator's `config_entry`.
 
 ### Statistics, not entity state
 
@@ -105,7 +105,7 @@ A day with no data is simply absent. A failed request aborts the **whole** refre
 | `leak` | `moisture` | `usageAlertState` contains `0` |
 | `high_usage` | `problem` | `usageAlertState` contains `1` |
 
-Fetched after the hourly window on every refresh, so it rides on the token the readings just used. A failed alert call does not fail the refresh: `ImportResult.alerts` is `None`, both entities go unavailable, and it is logged at info once when it starts failing and once when it recovers. Any body other than a code list with a null `Status` is treated as a failure, never as "no alerts", and an in-band `Status.Code` of `Unauthorized` rotates the token like the hourly calls. A hard 401 on the alert call rebuilds the session like any usage call, so a portal that persistently refuses alerts would cost one extra login per refresh. Both expose `alert_codes`, so a code the integration does not know yet is still visible.
+Fetched after the hourly window on every refresh, so it rides on the token the readings just used. A failed alert call does not fail the refresh: `ImportResult.alerts` is `None`, both entities go unavailable (as they do, unlike the data entities, as soon as a whole refresh fails), and it is logged at info once when it starts failing and once when it recovers. Any body other than a code list with a null `Status` is treated as a failure, never as "no alerts", and an in-band `Status.Code` of `Unauthorized` rotates the token like the hourly calls. A hard 401 on the alert call rebuilds the session like any usage call, so a portal that persistently refuses alerts would cost one extra login per refresh. Both expose `alert_codes`, so a code the integration does not know yet is still visible.
 Account sensors come from `GetAccountDetails`, called once per refresh after the statistics are written. If that call fails, they show unavailable and the import still counts as a success.
 
 | Key | Source (`accountDetailField`) | Notes |
@@ -150,7 +150,7 @@ Ids are `<kind>_<serial slug>`. None is fixable from HA; each clears itself when
 | `currency_mismatch` | A successful refresh finds the instance currency is not GBP | A successful refresh finds it is GBP |
 | `account_closed` | `Account.AccountType` is 3 (closed; the site's "SmartClosed"). Severity error: remove the entry. A missing account type leaves it as it was | The account type is anything else |
 
-A failed refresh never raises `stale_readings`: a portal outage shows as unavailable entities instead.
+A failed refresh never raises `stale_readings`: a portal outage shows as unavailable entities instead, once the 24 hour grace runs out.
 
 ### Error model
 
@@ -164,6 +164,8 @@ A failed refresh never raises `stale_readings`: a portal outage shows as unavail
 | any other exception | Bug or unexpected shape | – | – | `unknown` (logged with traceback) |
 
 `NWLSessionError` is always caught **before** `NWLAuthError`. A dropped session must never prompt the user for a new password. Only a 401/403 from `/api/Auth/Login` itself raises `NWLAuthError`. A 401/403 from any other endpoint raises `NWLSessionError`.
+
+A refresh that fails with `UpdateFailed` retries after 15 minutes, then 30 minutes, 1, 2 and 4 hours, then every 6 hours (`RETRY_DELAYS_MINUTES`); a success resets the schedule. A failed session rebuild is not retried inside the client: the next scheduled attempt logs in afresh. Reauth stops polling as Home Assistant does. Data entities stay available for 24 hours (`DATA_GRACE_HOURS`) after the coordinator's `last_success_time`, failed refreshes or not; a timer re-checks them when that runs out. The leak and high usage alerts follow plain `last_update_success`, so they go unavailable at once. The history import sensor stays available and shows `retrying` with `next_attempt`. HA's coordinator logs the first failure of a run at error and the recovery at info, not every retry.
 
 Exception messages carry only the path and HTTP status, never portal response text, because setup and refresh pass them to the UI and log. The first 300 characters of an error body (200 of a non-JSON one) go to the debug log instead.
 
@@ -347,7 +349,7 @@ The script exits non-zero if any check fails. Add a case here whenever parsing c
 
 ### Home Assistant test suite (no credentials, no network)
 
-`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes).
+`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes), and failure resilience (retry backoff, 24 hour grace, alerts unavailable at once, reauth stops polling).
 
 Needs Linux or WSL (HA does not run natively on Windows) and the Python version the pinned core wants (3.13 for 2025.8):
 

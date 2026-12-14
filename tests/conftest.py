@@ -15,7 +15,9 @@ from datetime import date, datetime, time
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.northumbrian_water.api import (
@@ -187,4 +189,12 @@ def mock_config_entry() -> MockConfigEntry:
         title=f"Account Number {METER.account_id}",
         unique_id=METER.meter_serial,
         data=dict(ENTRY_DATA),
+    )
+
+
+def reauth_started(hass: HomeAssistant) -> bool:
+    """Whether a reauth flow is in progress for the integration."""
+    return any(
+        flow["context"]["source"] == SOURCE_REAUTH
+        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     )

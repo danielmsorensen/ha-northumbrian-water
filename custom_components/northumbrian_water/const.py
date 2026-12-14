@@ -44,9 +44,14 @@ CURRENCY_GBP = "GBP"
 
 UPDATE_INTERVAL_HOURS = 6
 
-# Until the first import succeeds, retry this often rather than waiting a full
-# update interval with no data at all.
-INITIAL_RETRY_MINUTES = 15
+# After a failed refresh, retry after each of these in turn, then every update
+# interval; a success starts the schedule again. Soon enough that a portal blip
+# costs minutes, backing off so a long outage does not hammer the portal.
+RETRY_DELAYS_MINUTES = (15, 30, 60, 120, 240)
+
+# Data entities keep their last values this long after the last successful
+# refresh, so a failed one does not blank dashboards of day-old data anyway.
+DATA_GRACE_HOURS = 24
 
 # Fired once when a newer complete day of readings is published.
 EVENT_NEW_DATA = f"{DOMAIN}_new_data"
