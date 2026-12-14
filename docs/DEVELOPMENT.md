@@ -15,6 +15,7 @@ This is the technical companion to the user-facing [README](../README.md). It co
 | `custom_components/northumbrian_water/config_flow.py` | Setup, meter picker, reauth, and the options flow (lookback days). |
 | `custom_components/northumbrian_water/diagnostics.py` | Diagnostics download, with credentials and identifiers redacted. |
 | `custom_components/northumbrian_water/const.py` | Tunables: lookback (10 days), initial import (30 days), backfill cap (90 days), refresh interval (6 hours), retry backoff after a failed refresh (15 minutes doubling to 4 hours, then 6 hours), data grace (24 hours), incident poll (60 minutes). |
+| `custom_components/northumbrian_water/store.py` | Versioned dataclass store (HA `Store`) for the coordinator state saved across restarts. |
 | `custom_components/northumbrian_water/statistics_plan.py` | Pure, HA-free decisions for each refresh: how far back to fetch and which sum to continue from. |
 | `custom_components/northumbrian_water/brand/` | Icons and logos that HA 2026.3+ serves directly. Keep the `@2x` icons: HA's fallback for `dark_icon@2x.png` skips `dark_icon.png`, so without them dark mode shows the navy icon. |
 | `tools/` | Offline parsing tests and live diagnostic scripts (see [Testing](#testing)). |
@@ -46,13 +47,22 @@ config entry ──► NorthumbrianWaterClient (api.py)       one aiohttp sessio
                 └─ page load (token) + GetEvents → [SupplyIncident] ──► binary sensor
 ```
 
-The incident coordinator is not refreshed at setup: it needs the location, which arrives with the background history import. A listener on the readings coordinator triggers its first poll once the location is known. A failure only leaves its sensor unavailable.
+The incident coordinator needs the location: setup polls it at once when a saved location exists, otherwise a listener on the readings coordinator triggers its first poll once the background import supplies it. A failure only leaves its sensor unavailable.
 
 ### Setup
 
 `async_setup_entry` builds a dedicated client session with its own `aiohttp.CookieJar`, so the portal's cookies never mix with the rest of Home Assistant. It then calls `async_bind_account` before the first refresh, because the usage endpoints only work after the account walk (see [API traps](#api-traps)).
 
-That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. Entities are unknown (alerts unavailable) until it lands. Because setup no longer covers it, a failed first import retries on the backoff schedule (see [Error model](#error-model)) like any failed refresh, and an auth failure starts reauth through the coordinator's `config_entry`.
+That login is the only part setup waits for. It proves the credentials and the account in a few seconds, so bad credentials still fail setup (reauth) and an unreachable portal still retries setup (`ConfigEntryNotReady`). The first refresh, one portal call per day of a 30 day window and typically 2 to 3 minutes, then runs as a config entry background task: the config flow dialog closes straight away with a message saying the import is running, and Home Assistant startup does not wait for it. On a first install entities are unknown (alerts unavailable) until it lands; after a restart or reload they show the saved state meanwhile. Because setup no longer covers it, a failed first import retries on the backoff schedule (see [Error model](#error-model)) like any failed refresh, and an auth failure starts reauth through the coordinator's `config_entry`.
+
+### Saved state
+
+One versioned HA `Store` per entry (`.storage/northumbrian_water.<entry_id>`, private) holds `coordinator.SavedState`: the last `ImportResult`, complete and settled days, location, last announced full day, backfilled-from row and last success time. Written after each successful refresh; loaded at setup before the login and the platforms.
+
+- The result is restored only within the 24 h data grace; the grace runs from the saved success time.
+- `EVENT_NEW_DATA` compares against the saved last full day, so a restart does not repeat a day but announces one published while HA was down.
+- Missing state, another version, or anything that does not decode is ignored (debug log): setup carries on as a fresh install. A field added with a default needs no version bump.
+- Removed in `async_remove_entry`. The file holds the location: never log it or put it in diagnostics.
 
 ### Statistics, not entity state
 
@@ -70,11 +80,11 @@ The portal publishes readings a day or two late, so there is no live value to re
 
 | Situation | Days requested |
 | --- | --- |
-| First refresh after start or reload | `max(lookback, 30)` + today |
+| First refresh while a statistic being written has no rows (new install, cost just switched on) | `max(lookback, 30)` + today |
 | Routine refresh | From the oldest unsettled day in the last `lookback` days (default 10, options range 2 to 60), at least 3 days (`REVISION_DAYS`), + today |
 | Newest stored statistic older than the above | Back to that statistic's local day, capped at 90 days (`MAX_BACKFILL_DAYS`) + today |
 
-A day is settled once a fetch found it complete (`full_day_hours`) with no estimated hour, and the statistics from that fetch were written. Settled days older than `REVISION_DAYS` are not fetched again; any other day in the lookback (empty, partial, estimated) is, until it settles or leaves the lookback. The window stays contiguous up to today, since sums are recomputed from its first hour, and also keeps the newest complete day, which the last-full-day sensors read. Typically 3 to 4 days instead of 11. Day status is kept in memory only, so the first refresh after a start or reload fetches its whole window. Pure logic in `statistics_plan.unsettled_window_days`.
+A day is settled once a fetch found it complete (`full_day_hours`) with no estimated hour, and the statistics from that fetch were written. Settled days older than `REVISION_DAYS` are not fetched again; any other day in the lookback (empty, partial, estimated) is, until it settles or leaves the lookback. The window stays contiguous up to today, since sums are recomputed from its first hour, and also keeps the newest complete day, which the last-full-day sensors read. Typically 3 to 4 days instead of 11. Day status is saved with the rest of the coordinator state (see [Saved state](#saved-state)), so a restart or reload fetches only the unsettled days; without saved state the first refresh fetches the whole lookback. Pure logic in `statistics_plan.unsettled_window_days`.
 
 After more than 90 days of downtime the older part of the gap stays empty, but the sum still carries across it. A gap is reached for once per newest stored row: if the portal returns nothing newer (a meter that stopped reporting), later refreshes go back to the usual window instead of repeating the long fetch every 6 hours. Each day is one portal call, so the cap bounds how long the catch-up takes.
 
@@ -349,7 +359,7 @@ The script exits non-zero if any check fails. Add a case here whenever parsing c
 
 ### Home Assistant test suite (no credentials, no network)
 
-`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes), and failure resilience (retry backoff, 24 hour grace, alerts unavailable at once, reauth stops polling).
+`tests/` runs the integration inside a real Home Assistant core via `pytest-homeassistant-custom-component`, with `NorthumbrianWaterClient` mocked at the class boundary and an in-memory recorder. Covers the config, reauth and options flows, setup/unload and its error mapping, the sensors, diagnostics redaction, and the statistics import (sums continuous and never decreasing across re-imports, backfills and failed refreshes), failure resilience (retry backoff, 24 hour grace, alerts unavailable at once, reauth stops polling), and saved state (values before any fetch after a reload, unsettled days only, 30 days only with an empty recorder, unusable state ignored, new-data event not repeated, removed with the entry).
 
 Needs Linux or WSL (HA does not run natively on Windows) and the Python version the pinned core wants (3.13 for 2025.8):
 
@@ -381,7 +391,7 @@ Use the live tools sparingly. Each run is a real login, and repeated failures tr
 1. Copy `custom_components/northumbrian_water` into a test instance's `config/custom_components/` and restart.
 2. Enable debug logging for `custom_components.northumbrian_water`.
 3. Check **Developer tools > Statistics** for both statistic ids, and enable the two diagnostic sensors.
-4. Reload the entry and confirm `hours_in_last_import` jumps to roughly 700 (the 30-day window), then drops to roughly 240 on the next routine refresh.
+4. Reload the entry: the sensors keep their values throughout, and `hours_in_last_import` reads roughly 100 (only unsettled days), not 700 (the 30 day first import).
 5. Download diagnostics and confirm nothing identifying survives redaction.
 
 ### Continuous integration

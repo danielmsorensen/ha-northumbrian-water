@@ -37,6 +37,7 @@ from .coordinator import (
     NorthumbrianWaterCoordinator,
     NorthumbrianWaterIncidentCoordinator,
     issue_id_for,
+    state_store,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +80,11 @@ async def async_setup_entry(
         address=entry.data.get(CONF_ADDRESS),
     )
 
+    # What the last run had imported, so the entities show it straight away
+    # and the first refresh fetches only the days not yet settled.
+    store = state_store(hass, entry.entry_id)
+    saved = await store.async_load()
+
     try:
         # Logs in and selects this meter's account in the portal session, which
         # the usage endpoints need before they will return anything.
@@ -98,12 +104,14 @@ async def async_setup_entry(
         client,
         meter,
         entry.options.get(CONF_LOOKBACK_DAYS, DEFAULT_LOOKBACK_DAYS),
+        store=store,
+        saved=saved,
         write_cost=entry.options.get(CONF_COST_STATISTIC, DEFAULT_COST_STATISTIC),
     )
 
-    # No refresh here: it needs the location from the background import below,
-    # so its first poll follows that import. A failure only leaves the incident
-    # sensor unavailable until the next poll.
+    # No refresh here: it needs the location, saved or from the background
+    # import below. A failure only leaves the incident sensor unavailable until
+    # the next poll.
     incidents = NorthumbrianWaterIncidentCoordinator(hass, entry, client, coordinator)
     entry.async_on_unload(
         coordinator.async_add_listener(incidents.async_readings_updated)
@@ -113,12 +121,15 @@ async def async_setup_entry(
         client=client, coordinator=coordinator, incidents=incidents
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # With a saved location, polls now rather than after the import.
+    incidents.async_readings_updated()
 
     # The login above has proven the credentials and the account. The history
     # import is one portal call per day, minutes for the 30 day first window,
     # so it runs in the background: the setup dialog closes and Home Assistant
-    # finishes starting without waiting for it. The entities stay unknown until
-    # it lands, and an auth failure still starts reauth via the coordinator.
+    # finishes starting without waiting for it. The entities show the saved
+    # state meanwhile, or stay unknown on a first install, and an auth failure
+    # still starts reauth via the coordinator.
     entry.async_create_background_task(
         hass, coordinator.async_refresh(), f"{DOMAIN} history import"
     )
@@ -137,8 +148,9 @@ async def async_unload_entry(
 async def async_remove_entry(
     hass: HomeAssistant, entry: NorthumbrianWaterConfigEntry
 ) -> None:
-    """Drop the entry's repair issues, which would otherwise outlive it."""
+    """Drop the entry's repair issues and saved state, which would outlive it."""
     for kind in ISSUE_KINDS:
         ir.async_delete_issue(
             hass, DOMAIN, issue_id_for(kind, entry.data[CONF_METER_SERIAL])
         )
+    await state_store(hass, entry.entry_id).async_remove()
